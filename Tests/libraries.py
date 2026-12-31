@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The same checks for the Python and TypeScript libraries, through driver.py and driver.ts.
+"""The same checks for the Python, TypeScript and Go clients.
 
-libraries.py (--offline | --disposable) [python] [typescript]. Offline checks need no VMPal.
+libraries.py (--offline | --disposable) [python] [typescript] [go]. Offline checks need no VMPal.
 Integration checks create and delete sandboxes on a test engine configured as in api.py.
 NODE names a Node.js that runs TypeScript (22.18 and newer)."""
 import base64
@@ -27,7 +27,8 @@ from checks import GONE_SECONDS, IMAGE, MEMORY_MB, check, run, until
 
 HERE = Path(__file__).resolve().parent
 COMMANDS = {"python": [sys.executable, str(HERE / "driver.py")],
-            "typescript": [os.environ.get("NODE", "node"), "--disable-warning=ExperimentalWarning", str(HERE / "driver.ts")]}
+            "typescript": [os.environ.get("NODE", "node"), "--disable-warning=ExperimentalWarning", str(HERE / "driver.ts")],
+            "go": []}
 
 
 class Failed(Exception):
@@ -545,12 +546,12 @@ def hostile_archives(language):
         check(failed and "damaged" in str(failed), f"{language}: an archive with a wrong checksum", failed)
 
 
-def same_archives():
-    """What either library packs, both and this system's tar unpack to the same."""
-    with scratch() as folder, Program("python", VMPAL_SANDBOX_SOCKET="/none") as python, Program("typescript", VMPAL_SANDBOX_SOCKET="/none") as typescript:
+def same_archives(languages):
+    """Archives must round-trip between all the selected clients and the system tar."""
+    with scratch() as folder, contextlib.ExitStack() as stack:
         source = make_tree(folder / "source")
         expected = tree(source)
-        programs = {"python": python, "typescript": typescript}
+        programs = {name: stack.enter_context(Program(name, VMPAL_SANDBOX_SOCKET="/none")) for name in languages}
         for packer, program in programs.items():
             archive = folder / f"{packer}.tar"
             program("pack", name="", archive=str(archive), **{"from": str(source)})
@@ -568,10 +569,11 @@ def same_archives():
             with tarfile.open(archive, "w", format=form) as made:
                 for item in sorted(source.iterdir()):
                     made.add(item, arcname=item.name)
-            to = folder / f"other-{form}"
-            to.mkdir()
-            failed = typescript.fails("unpack", archive=str(archive), to=str(to))
-            check(failed is None and tree(to) == expected, f"an archive in format {form}, unpacked by typescript", failed or differences(expected, tree(to)))
+            for name, program in programs.items():
+                to = folder / f"other-{form}-{name}"
+                to.mkdir()
+                failed = program.fails("unpack", archive=str(archive), to=str(to))
+                check(failed is None and tree(to) == expected, f"an archive in format {form}, unpacked by {name}", failed or differences(expected, tree(to)))
 
 
 if __name__ == "__main__":
@@ -583,6 +585,10 @@ if __name__ == "__main__":
     each = [dropped_connections, refused_early, another_start, failed_making, hostile_archives] + ([] if offline else [commands, files, life])
     groups = {f"{language}: {group.__name__.replace('_', ' ')}": (lambda group=group, language=language: group(language))
               for language in languages for group in each}
-    if len(languages) == 2:
-        groups["same archives"] = same_archives
-    run(groups)
+    groups["same archives"] = lambda: same_archives(languages)
+    with scratch() as build:
+        if "go" in languages:
+            driver = str(build / "driver")
+            subprocess.run(["go", "build", "-o", driver, str(HERE / "driver.go")], cwd=HERE.parent / "Go", check=True)
+            COMMANDS["go"] = [driver]
+        run(groups)

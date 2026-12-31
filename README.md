@@ -1,10 +1,10 @@
 # VMPal Agent Sandbox
 
-Run a command in a disposable Linux VM, copy out the results and delete the VM. Use the native Python and TypeScript clients locally, or connect an official Daytona SDK to VMPal on your computer or through Fleet.
+Run a command in a disposable Linux VM, copy out the results and delete the VM. Use the native Python, TypeScript and Go clients locally, or connect an official Daytona SDK to VMPal on your computer or through Fleet.
 
 | Where the sandbox runs | Client | Setup |
 | --- | --- | --- |
-| Local Mac or Linux computer | [Python](#python) or [TypeScript](#typescript) | Start Containers in VMPal. The client finds the local engine automatically. |
+| Local Mac or Linux computer | [Python](#python), [TypeScript](#typescript) or [Go](#go) | Start Containers in VMPal. The client finds the local engine automatically. |
 | Local Mac, Windows or Linux computer | [Daytona examples](Examples/Daytona/) in Python, TypeScript and Go | Open **Settings › Sandboxes** in VMPal and add a client. |
 | Computer managed by Fleet | [Daytona examples](Examples/Daytona/) or [workspace CLI](#run-a-git-working-tree) | Enable a host in **Fleet › Sandboxes** and add a client there. |
 
@@ -51,7 +51,54 @@ try {
 }
 ```
 
-Both examples print `42`. The first run can take longer while VMPal downloads the image. Native sandboxes start with networking off. Use `network="internet"` in Python or `{ network: "internet" }` in TypeScript if a task needs internet access.
+## Go
+
+Use Go 1.24 or later. In your Go module, install the [native Go SDK](Go/).
+
+```sh
+go get github.com/TablePlus/vmpal-client/Go@latest
+```
+
+Save this as `main.go` and run `go run .` on the computer running VMPal.
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+
+    vmpal "github.com/TablePlus/vmpal-client/Go"
+)
+
+func main() {
+    if err := run(); err != nil {
+        log.Fatal(err)
+    }
+}
+
+func run() error {
+    ctx := context.Background()
+    var client vmpal.Client
+    box, err := client.Create(ctx, "python:3.12-slim", nil)
+    if err != nil {
+        return err
+    }
+    defer box.Delete(ctx)
+
+    result, err := box.Exec(ctx, []string{"python3", "-c", "print(6 * 7)"}, &vmpal.ExecOptions{Check: true})
+    if err != nil {
+        return err
+    }
+    fmt.Print(result.Stdout)
+    return nil
+}
+```
+
+All three examples print `42`. The first run can take longer while VMPal downloads the image. Native sandboxes start offline. To enable internet access, set `network="internet"` in Python, `{ network: "internet" }` in TypeScript or `&vmpal.CreateOptions{Network: "internet"}` in Go.
+
+For a client key from **Settings › Sandboxes** or **Fleet › Sandboxes**, use the [Daytona Go example](Examples/Daytona/main.go). The native Go module uses VMPal’s local sandbox API.
 
 ## Run a Git working tree
 
@@ -70,7 +117,7 @@ The export includes uncommitted edits and nonignored untracked files. Check the 
 
 ## Development
 
-The [native API reference](docs/api.md) covers endpoint discovery, authentication and sandbox lifetime. Run the offline suite on macOS or Linux with Git, tar, Python 3.10+ and Node.js 22.18+.
+The [native API reference](docs/api.md) covers endpoint discovery, authentication and sandbox lifetime. Run the offline suite on macOS or Linux with Git, tar, Python 3.10+, Node.js 22.18+ and Go 1.24+.
 
 ```sh
 sh Tests/offline.sh

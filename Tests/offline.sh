@@ -1,5 +1,5 @@
 #!/bin/sh
-# Test the two clients against a local stub and run the workspace tests.
+# Test the three clients against a local stub and run the workspace tests.
 set -eu
 tests=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 python=
@@ -10,5 +10,6 @@ done
 export NODE="${NODE:-$(command -v node || true)}" PYTHONDONTWRITEBYTECODE=1
 # Node.js runs TypeScript by itself since 22.18.
 "${NODE:-node}" -e 'process.exit(process.features.typescript ? 0 : 1)' 2>/dev/null || { echo "It needs Node.js 22.18 or newer (NODE names it)." >&2; exit 1; }
+(cd "$tests/../Go" && go test ./...)
 PYTHONPATH="$tests/../Python/src" "$python" "$tests/test_workspace.py"
 exec "$python" "$tests/libraries.py" --offline

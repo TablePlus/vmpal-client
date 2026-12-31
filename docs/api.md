@@ -1,6 +1,6 @@
 # VMPal sandbox API v1
 
-The native Python and TypeScript libraries use this API on macOS and Linux. For a client created in Settings or the Fleet dashboard, follow the [Daytona examples](../Examples/Daytona/).
+The native Python, TypeScript and Go libraries use this API on macOS and Linux. For a client created in Settings or the Fleet dashboard, follow the [Daytona examples](../Examples/Daytona/).
 
 ## Connect
 
@@ -38,6 +38,18 @@ These paths are relative to `/v1/sandboxes/{id}`.
 | `PUT /archive?path=…` or `GET /archive?path=…` | Transfer a directory as a PAX or GNU tar stream |
 
 The command body takes an argument array in `command` and accepts `cwd`, `env`, `user`, `stdin`, `timeoutSeconds`, `outputLimit` and `idempotencyKey`. Reuse the same idempotency key to recover a job after a dropped connection.
+
+## Go SDK
+
+[Install the native Go module](../README.md#go). A zero-value `vmpal.Client` uses the environment or the local socket above. For an explicit endpoint, set the client’s `URL` and `Key` together. Leave them empty to use `Socket`. A client can be shared between goroutines.
+
+- `client.Create(ctx, image, opts)` waits for a ready sandbox. The default timeout is ten minutes. Call `box.Delete(ctx)` when done. If your task has a deadline, use a separate cleanup context so you can still delete the sandbox after the deadline.
+- To reconnect later, create with `&vmpal.CreateOptions{Name: "build", Keep: true}` and use `client.Connect(ctx, "build")`. Time limits still apply. Use `client.List(ctx)` to find IDs and `box.Info(ctx)` to check state and command history.
+- `box.Exec(ctx, []string{"go", "test", "./..."}, opts)` waits for completion. The image must include the executable. Pass `[]string{"sh", "-c", script}` for shell syntax. `ExecOptions` accepts `Cwd`, `Env`, `User`, `Stdin`, `TimeoutSeconds`, `OutputLimit`, `OnStdout` and `OnStderr`. Use `Check: true` to return a `*vmpal.CommandFailed` on an unsuccessful exit. Otherwise inspect `result.OK`, `result.State` and `result.ExitCode`.
+- `box.Start(ctx, argv, opts)` returns a command with `Running(ctx)`, `Wait(ctx)` and `Cancel(ctx)`. Cancelling a wait leaves the command running. You can wait again.
+- `box.WriteFile(ctx, "input.txt", data)` and `box.ReadFile(ctx, "output.txt")` work with bytes. `box.Upload(ctx, "./src", "/workspace")` copies a directory’s contents. `box.Download(ctx, "/workspace/out", "./results")` merges into a local directory and can replace files. Use a fresh destination and review files before running them.
+
+Run `go test -race ./...` in `Go/` for the native tests. Run `python3 Tests/libraries.py --offline go` from the repository root to check the Go SDK against the same test engine as the Python and TypeScript clients.
 
 ## Integration tests
 
