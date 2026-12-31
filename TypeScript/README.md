@@ -3,13 +3,13 @@
 Run commands in disposable Linux VMs from TypeScript or JavaScript. Use Node.js 20 or later and ES modules.
 
 ```sh
-npm install vmpal
+npm install @tableplus/vmpal
 ```
 
 For TypeScript projects, install `typescript` and `@types/node` as development dependencies. Save the following example as `example.mjs` and run `node example.mjs`.
 
 ```js
-import { Sandbox } from "vmpal";
+import { Sandbox } from "@tableplus/vmpal";
 
 const box = await Sandbox.create("alpine:3.24");
 try {

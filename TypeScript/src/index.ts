@@ -1,7 +1,7 @@
 /**
  * Run disposable Linux sandboxes locally or through VMPal Fleet.
  *
- *     import { Sandbox } from "vmpal";
+ *     import { Sandbox } from "@tableplus/vmpal";
  *
  *     await using box = await Sandbox.create("node:22", { network: "internet" });
  *     await box.files.upload("./app", "/workspace");

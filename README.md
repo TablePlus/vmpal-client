@@ -8,7 +8,7 @@ Run a command in a disposable Linux VM, copy out the results and delete the VM. 
 | Local Mac, Windows or Linux computer with a client key | [Python](#python), [TypeScript](#typescript) or [Daytona examples](Examples/Daytona/) | Open **Settings › Sandboxes** in VMPal and add a client. |
 | Computer managed by Fleet | [Python](#python), [TypeScript](#typescript), [workspace CLI](#run-a-git-working-tree) or [Daytona examples](Examples/Daytona/) | Enable a host in **Fleet › Sandboxes** and add a client there. |
 
-[Download VMPal](https://vmpal.com/download) and use a version that supports sandboxes. The native clients have no third-party runtime dependencies. The commands below start in the root of this repository.
+[Download VMPal](https://vmpal.com/download) and use a version that supports sandboxes. The native clients have no third-party runtime dependencies.
 
 ## Choose where to run
 
@@ -25,7 +25,7 @@ Use Python 3.10 or newer in a virtual environment.
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install ./Python
+python3 -m pip install vmpal
 ```
 
 ```python
@@ -38,17 +38,16 @@ with Sandbox.create("python:3.12-slim") as box:
 
 ## TypeScript
 
-Use Node.js 20 or newer. Build the ESM package and its TypeScript declarations.
+Use Node.js 20 or newer. The package includes TypeScript declarations.
 
 ```sh
-npm --prefix TypeScript ci
-npm --prefix TypeScript run build
+npm install @tableplus/vmpal
 ```
 
-Save this example as `example.mjs` in the repository root and run `node example.mjs`.
+Save this example as `example.mjs` in your project and run `node example.mjs`.
 
 ```js
-import { Sandbox } from "./TypeScript/dist/index.js";
+import { Sandbox } from "@tableplus/vmpal";
 
 const box = await Sandbox.create("node:24");
 try {
@@ -124,6 +123,8 @@ The export includes uncommitted edits and nonignored untracked files. Check the 
 - On Mac, `--vm "CI Mac"` runs the job in a clone of a shut-down VM using the VMPal CLI. VM clones use shared networking.
 
 ## Development
+
+To build from a checkout, run `python3 -m pip install ./Python` in a virtual environment, or run `npm --prefix TypeScript ci` followed by `npm --prefix TypeScript run build` from the repository root.
 
 The [native API reference](docs/api.md) covers endpoint discovery, authentication and sandbox lifetime. Run the offline suite on macOS or Linux with Git, tar, Python 3.10+, Node.js 22.18+ and Go 1.24+.
 
