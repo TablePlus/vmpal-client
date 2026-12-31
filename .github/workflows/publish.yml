@@ -1,0 +1,69 @@
+name: Publish Python package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version in Python/pyproject.toml
+        required: true
+        type: string
+      publish:
+        description: Upload the checked distributions to PyPI
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Check release version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, tomllib
+          project = tomllib.loads(pathlib.Path("Python/pyproject.toml").read_text())["project"]
+          if project["name"] != "vmpal" or project["version"] != os.environ["VERSION"]:
+              raise SystemExit("Check the package name and version in Python/pyproject.toml.")
+          PY
+      - name: Build and test
+        run: |
+          python -m pip install build twine
+          python -m build --outdir dist Python
+          python -m twine check --strict dist/*
+          python -m pip install --no-deps dist/*.whl
+          python -I -c "from vmpal import Sandbox"
+          python Tests/test_workspace.py
+          python Tests/libraries.py --offline python
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
