@@ -1,4 +1,4 @@
-# For local VMPal, use DAYTONA_V2_API_URL from Settings › Sandboxes (usually http://127.0.0.1:3986).
+# For local VMPal, use DAYTONA_V2_API_URL from Settings › Sandboxes (usually http://127.0.0.1:39868).
 # For Fleet, use DAYTONA_V2_API_URL=https://vmpal.com/v1/sandbox
 # Set DAYTONA_API_KEY to the matching key from Add Client in VMPal or Fleet.
 

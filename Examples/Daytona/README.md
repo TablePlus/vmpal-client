@@ -11,13 +11,13 @@ Set both Daytona variables in the example process. Use the URL and matching key 
 
 | Variable | Value |
 | --- | --- |
-| `DAYTONA_V2_API_URL` | Use the local VMPal URL (usually `http://127.0.0.1:3986`) or `https://vmpal.com/v1/sandbox` for Fleet, without a trailing slash. |
+| `DAYTONA_V2_API_URL` | Use the local VMPal URL (usually `http://127.0.0.1:39868`) or `https://vmpal.com/v1/sandbox` for Fleet, without a trailing slash. |
 | `DAYTONA_API_KEY` | The client key issued for that address. Use a secret manager or a hidden prompt. Keep the key out of source files, shell history and the sandbox. |
 
 For a local client in Bash or Zsh, run these lines one at a time. For Fleet, replace the URL with `https://vmpal.com/v1/sandbox`. Paste the key when `read` waits for input and press Return.
 
 ```sh
-export DAYTONA_V2_API_URL=http://127.0.0.1:3986
+export DAYTONA_V2_API_URL=http://127.0.0.1:39868
 read -rs DAYTONA_API_KEY
 export DAYTONA_API_KEY
 ```

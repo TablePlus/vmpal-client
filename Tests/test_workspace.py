@@ -63,7 +63,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_client_and_legacy_flag_accept_a_configured_client(self):
         for flag in ("--client", "--daytona"):
-            with self.subTest(flag=flag), mock.patch.dict(os.environ, VMPAL_V1_API_URL="http://127.0.0.1:3986",
+            with self.subTest(flag=flag), mock.patch.dict(os.environ, VMPAL_V1_API_URL="http://127.0.0.1:39868",
                                                           VMPAL_API_KEY="test"), mock.patch.object(ws.Sandbox, "create") as create:
                 create.side_effect = ValueError("Reached the configured client")
                 _, report = self.run_job([flag, *self.target], self.temp / flag)

@@ -9,7 +9,7 @@ With VMPal SDK 0.2.0 or later, [Python](../Examples/VMPal/example.py) and [TypeS
 | Target | Environment |
 | --- | --- |
 | Local discovery on macOS or Linux | Start Containers in VMPal. Leave sandbox URLs and keys unset. |
-| Local client on Windows, macOS or Linux | Open **Settings › Sandboxes › Add Client**. Set `VMPAL_V1_API_URL` to the URL shown there (usually `http://127.0.0.1:3986`) and `VMPAL_API_KEY` to the key from VMPal. |
+| Local client on Windows, macOS or Linux | Open **Settings › Sandboxes › Add Client**. Set `VMPAL_V1_API_URL` to the URL shown there (usually `http://127.0.0.1:39868`) and `VMPAL_API_KEY` to the key from VMPal. |
 | Fleet | Enable a computer in **Fleet › Sandboxes** and choose **Add Client**. Set `VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox` and `VMPAL_API_KEY` to the Fleet client key. |
 
 Set the URL and key in the calling process. VMPal shows the key once. Keep it out of logs, shell history, source code and the sandbox. The SDKs reject mixed or incomplete pairs. A connection failure never falls back to local discovery.

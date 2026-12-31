@@ -11,7 +11,7 @@ For TypeScript projects, install `typescript` and `@types/node` as development d
 ## Choose where to run
 
 - **Local discovery on macOS or Linux.** Start Containers in [VMPal](https://vmpal.com/download) and leave the sandbox URL and key unset.
-- **Local client on Windows, macOS or Linux.** Open **Settings › Sandboxes › Add Client**. Set `VMPAL_V1_API_URL` to the displayed URL (usually `http://127.0.0.1:3986`) and `VMPAL_API_KEY` to the key VMPal shows once.
+- **Local client on Windows, macOS or Linux.** Open **Settings › Sandboxes › Add Client**. Set `VMPAL_V1_API_URL` to the displayed URL (usually `http://127.0.0.1:39868`) and `VMPAL_API_KEY` to the key VMPal shows once.
 - **Fleet.** Enable a computer in **Fleet › Sandboxes** and choose **Add Client**. Set `VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox` and `VMPAL_API_KEY` to the key from Fleet.
 
 Set one matching pair in your program’s environment before it starts. The SDK rejects mixed or incomplete pairs. Keep the key out of code, logs and the sandbox.
@@ -22,7 +22,7 @@ Save this as `example.mjs` and run `node example.mjs`.
 
 ```js
 // On macOS or Linux, start Containers for local discovery without credentials.
-// For a local client, set VMPAL_V1_API_URL to the URL in Settings (usually http://127.0.0.1:3986).
+// For a local client, set VMPAL_V1_API_URL to the URL in Settings (usually http://127.0.0.1:39868).
 // For Fleet, use VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox
 // In your environment, set VMPAL_API_KEY to the matching key from Add Client.
 

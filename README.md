@@ -11,7 +11,7 @@ Select a target before starting your program. The [workspace CLI](#run-a-git-wor
 | Target | Client | Setup |
 | --- | --- | --- |
 | Local discovery on macOS or Linux | [Python](#python), [TypeScript](#typescript) or [Go](#go) | Start Containers in VMPal. Leave the sandbox URL and key unset. |
-| Local client on Windows, macOS or Linux | Python or TypeScript | In **Settings › Sandboxes**, allow programs to create sandboxes and choose **Add Client**. Set `VMPAL_V1_API_URL` to the displayed URL (usually `http://127.0.0.1:3986`) and `VMPAL_API_KEY` to the key VMPal shows once. |
+| Local client on Windows, macOS or Linux | Python or TypeScript | In **Settings › Sandboxes**, allow programs to create sandboxes and choose **Add Client**. Set `VMPAL_V1_API_URL` to the displayed URL (usually `http://127.0.0.1:39868`) and `VMPAL_API_KEY` to the key VMPal shows once. |
 | Fleet | Python or TypeScript | Have an administrator enable a computer in **Fleet › Sandboxes** and choose **Add Client**. Set `VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox` and `VMPAL_API_KEY` to the key from Fleet. Commands, files and output pass through the Fleet server. |
 
 For a client key, set both variables in the calling process. Mixed or incomplete pairs are rejected. Keep the key out of source code, shell history, logs and the sandbox. If you use a private environment file, load it with your runner. The SDKs read the process environment.
@@ -34,7 +34,7 @@ Run the [Python example](Examples/VMPal/example.py) with `python3 Examples/VMPal
 
 ```python
 # On macOS or Linux, start Containers for local discovery without credentials.
-# For a local client, set VMPAL_V1_API_URL to the URL in Settings (usually http://127.0.0.1:3986).
+# For a local client, set VMPAL_V1_API_URL to the URL in Settings (usually http://127.0.0.1:39868).
 # For Fleet, use VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox
 # In your environment, set VMPAL_API_KEY to the matching key from Add Client.
 
@@ -57,7 +57,7 @@ Run the [Node.js example](Examples/VMPal/example.mjs) with `node Examples/VMPal/
 
 ```js
 // On macOS or Linux, start Containers for local discovery without credentials.
-// For a local client, set VMPAL_V1_API_URL to the URL in Settings (usually http://127.0.0.1:3986).
+// For a local client, set VMPAL_V1_API_URL to the URL in Settings (usually http://127.0.0.1:39868).
 // For Fleet, use VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox
 // In your environment, set VMPAL_API_KEY to the matching key from Add Client.
 
