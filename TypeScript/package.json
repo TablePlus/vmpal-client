@@ -1,8 +1,13 @@
 {
   "name": "vmpal",
   "version": "0.1.0",
-  "description": "Throwaway Linux VMs for coding agents, run by VMPal on this computer",
+  "description": "Run disposable Linux sandboxes locally or through VMPal Fleet",
   "homepage": "https://vmpal.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TablePlus/vmpal-client.git",
+    "directory": "TypeScript"
+  },
   "type": "module",
   "engines": { "node": ">=20" },
   "exports": {

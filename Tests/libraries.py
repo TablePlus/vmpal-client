@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from checks import GONE_SECONDS, IMAGE, MEMORY_MB, check, run, until
 
@@ -41,11 +42,12 @@ class Program:
     """A program that uses the library, which the checks can kill."""
 
     def __init__(self, language, **environment):
-        given = {**os.environ, **environment}
+        given = os.environ.copy()
         if environment:  # Its own server's, not the real engine's
-            for name in ("VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY", "VMPAL_SANDBOX_SOCKET"):
-                if name not in environment:
-                    given.pop(name, None)
+            for name in tuple(given):
+                if name.startswith("DAYTONA_") or name in ("VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY", "VMPAL_SANDBOX_SOCKET"):
+                    del given[name]
+            given.update(environment)
         self.process = subprocess.Popen(COMMANDS[language], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=given)
         self.pid = json.loads(self.process.stdout.readline())["ready"]
         self.answers, self.count, self.lock, self.ended = {}, 0, threading.Lock(), False
@@ -314,6 +316,7 @@ class Server:
                 return b"".join(parts)
 
             def answer(self):
+                outer.requests.append(f"{self.command} {self.path.split('?')[0]}")
                 if self.headers.get("Authorization") != f"Bearer {outer.key}":
                     self.body()
                     return self.reply(401, {"message": "key"})
@@ -322,7 +325,7 @@ class Server:
                     self.reply(*given)
 
             def reply(self, status, answer):
-                data = json.dumps(answer).encode()
+                data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -332,6 +335,7 @@ class Server:
 
         class Engine(Handler):
             def do_POST(self):
+                outer.requests.append("discovery")
                 self.reply(*outer.asked())
 
         class Quiet:
@@ -458,10 +462,125 @@ def another_start(language):
         address = f"http://127.0.0.1:{second.web.server_address[1]}/v1"
         with Program(language, VMPAL_SANDBOX_URL=address, VMPAL_SANDBOX_KEY="four", VMPAL_SANDBOX_SOCKET="/none") as program:
             check(program("list")[0]["id"] == "Bearer four", f"{language}: an address and key of its own")
-        with Program(language, VMPAL_SANDBOX_URL=address) as program:
+        with Program(language, VMPAL_SANDBOX_URL=address, VMPAL_SANDBOX_SOCKET=second.path) as program:
             failed = program.fails("list")
             check(failed and "VMPAL_SANDBOX_KEY" in str(failed), f"{language}: an address without its key", failed)
         second.stop()
+
+
+def invalid_endpoints(language):
+    """Invalid configuration must fail before discovering a fallback or transmitting credentials."""
+    requests = []
+
+    def handle(request, call):
+        requests.append(call)
+        return 200, []
+
+    with scratch() as folder:
+        server = Server(folder, handle)
+        try:
+            _, found = server.asked()
+            url, key = found["url"], found["key"]
+
+            def discovered():
+                requests.append("discovery")
+                return 200, found
+
+            server.asked = discovered
+            for name, invalid in (("missing URL", ""), ("scheme", url.replace("http:", "ftp:")),
+                                  ("missing host", "http:///v1"), ("port", "http://127.0.0.1:bad/v1"),
+                                  ("credentials", url.replace("://", "://user:password@")), ("bad escape", url + "%zz"),
+                                  ("query", url + "?token=private"), ("fragment", url + "#private")):
+                with Program(language, VMPAL_SANDBOX_SOCKET=server.path, VMPAL_SANDBOX_URL=invalid, VMPAL_SANDBOX_KEY=key) as program:
+                    failed = program.fails("list")
+                    check(failed and failed.kind == "SandboxError" and "VMPAL_SANDBOX_URL" in str(failed) and not requests,
+                          f"{language}: rejects invalid endpoint ({name}) before connecting", failed)
+            for field, value in (("url", url + "/unexpected"), ("api", 2), ("key", "")):
+                server.asked = lambda: (200, {**found, field: value})
+                with Program(language, VMPAL_SANDBOX_SOCKET=server.path) as program:
+                    failed = program.fails("list")
+                    check(failed and failed.kind == "SandboxError" and "invalid local sandbox endpoint" in str(failed) and not requests,
+                          f"{language}: refuses invalid engine {field}", failed)
+        finally:
+            server.stop()
+
+
+def fleet_sandbox(language):
+    """The same SDK operations through Fleet's sandbox and toolbox routes."""
+    running = {"id": "box", "status": "running", "image": {"name": IMAGE}}
+    processes = "/sandbox/toolbox/box/processes"
+    terminal = {"id": "job", "state": "terminal", "reason": "exited", "exitCode": 0}
+    data = b"\x00\xff\nbinary"
+    created = []
+
+    def handle(request, call):
+        query = parse_qs(urlsplit(request.path).query)
+        body = request.body()
+        if call == "POST /sandbox/sandboxes":
+            created.append(json.loads(body))
+            return 202, {"id": "box" if created[-1]["image"] == IMAGE else "bad", "status": "booting"}
+        if call == "GET /sandbox/sandboxes":
+            return 200, {"sandboxes": [running], "next_cursor": None}
+        if call == "GET /sandbox/sandboxes/box":
+            return 200, running
+        if call == "GET /sandbox/sandboxes/bad" and query.get("wait") == ["running"] and "timeout_ms" in query:
+            return 200, {"id": "bad", "status": "failed", "error": "No such image"}
+        if call in ("DELETE /sandbox/sandboxes/box", "DELETE /sandbox/sandboxes/bad"):
+            return 202, {"status": "deleting"}
+        if (call == f"POST {processes}" and query.get("logs") == ["text"] and "waitMs" in query
+                and json.loads(body).get("argv") == ["sh", "-c", "echo hi"]):
+            return 201, {**terminal, "logs": {"frames": [{"channel": "stdout", "data": "hi\n"}],
+                                            "firstAvailableCursor": "0", "nextCursor": "1", "eof": False}}
+        if call == f"GET {processes}/job/logs" and query.get("cursor") == ["1"]:
+            return 200, {"frames": [{"channel": "stderr", "data": "warning"}],
+                         "firstAvailableCursor": "0", "nextCursor": "2", "eof": True}
+        if call == f"GET {processes}/job":
+            return 200, terminal
+        if query.get("path") == ["/workspace/a + b"]:
+            if (call == "POST /sandbox/toolbox/box/files/upload" and request.headers.get_content_type() == "multipart/form-data"
+                    and b'name="file"' in body and data in body):
+                return 200, b""
+            if call == "GET /sandbox/toolbox/box/files/download" and "POST /v1/sandbox/toolbox/box/files/upload" in server.requests:
+                return 200, data
+        return 400, {"message": f"Unexpected request: {call}"}
+
+    with scratch() as folder:
+        server = Server(folder, handle)
+        try:
+            url = server.asked()[1]["url"] + "/sandbox"
+            daytona = {"DAYTONA_V2_API_URL": url, "DAYTONA_API_KEY": server.key}
+            vmpal = {"VMPAL_SANDBOX_URL": url + "/", "VMPAL_SANDBOX_KEY": server.key}
+            for invalid in ({"DAYTONA_V2_API_URL": url}, {"DAYTONA_API_KEY": server.key},
+                            {"DAYTONA_V2_API_URL": url, "VMPAL_SANDBOX_KEY": server.key}, {**daytona, **vmpal},
+                            {**daytona, "DAYTONA_V2_API_URL": url + "?private"}):
+                with Program(language, VMPAL_SANDBOX_SOCKET=server.path, **invalid) as program:
+                    failed = program.fails("list")
+                    check(failed and failed.kind == "SandboxError" and "DAYTONA" in str(failed) and not server.requests,
+                          f"{language}: rejects {list(invalid)} before connecting", failed)
+            for pair in (daytona, vmpal):
+                label = f"{language} with {next(iter(pair))}"
+                server.requests.clear()
+                with Program(language, VMPAL_SANDBOX_SOCKET=server.path, **pair) as program:
+                    box = program("create", image=IMAGE)
+                    options = created[-1]
+                    check(box == "box" and options.get("network_policy", {}).get("block_all") is True
+                          and "hold" not in options and options.get("idempotency_key"), f"{label}: isolated by default", options)
+                    check(program("list")[0]["id"] == box and program("info", box=box)["state"] == "ready", f"{label}: list and info")
+                    result = program("exec", box=box, command="echo hi")
+                    check(result["ok"] and result["stdout"] == "hi\n" and result["stderr"] == "warning",
+                          f"{label}: reads paged process logs", result)
+                    encoded = base64.b64encode(data).decode()
+                    program("write", box=box, path="a + b", data=encoded)
+                    check(program("read", box=box, path="a + b") == encoded, f"{label}: binary file transfers")
+                    program("delete", box=box)
+                    failed = program.fails("create", image="missing")
+                    check(failed and "No such image" in str(failed) and "DELETE /v1/sandbox/sandboxes/bad" in server.requests,
+                          f"{label}: deletes a sandbox that failed to boot", failed)
+                    check("DELETE /v1/sandbox/sandboxes/box" in server.requests
+                          and all(" /v1/sandbox/" in path and not path.endswith("/hold") for path in server.requests),
+                          f"{label}: only Fleet routes, no local hold", server.requests)
+        finally:
+            server.stop()
 
 
 def failed_making(language):
@@ -582,9 +701,12 @@ if __name__ == "__main__":
         from api import require_disposable_engine
         require_disposable_engine()
     languages = [name for name in sys.argv[1:] if name in COMMANDS] or list(COMMANDS)
-    each = [dropped_connections, refused_early, another_start, failed_making, hostile_archives] + ([] if offline else [commands, files, life])
+    each = [dropped_connections, refused_early, another_start, invalid_endpoints, failed_making, hostile_archives] + ([] if offline else [commands, files, life])
     groups = {f"{language}: {group.__name__.replace('_', ' ')}": (lambda group=group, language=language: group(language))
               for language in languages for group in each}
+    for language in languages:
+        if language in ("python", "typescript"):
+            groups[f"{language}: Fleet sandbox"] = lambda language=language: fleet_sandbox(language)
     groups["same archives"] = lambda: same_archives(languages)
     with scratch() as build:
         if "go" in languages:

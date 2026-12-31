@@ -24,6 +24,8 @@ def require_disposable_engine():
         sys.exit("Integration tests create and delete sandboxes. Pass --disposable only for a dedicated test engine.")
     path = os.getenv("VMPAL_SANDBOX_SOCKET")
     url, key = os.getenv("VMPAL_SANDBOX_URL"), os.getenv("VMPAL_SANDBOX_KEY")
+    if os.getenv("DAYTONA_V2_API_URL") or os.getenv("DAYTONA_API_KEY") or (url or "").rstrip("/").endswith("/v1/sandbox"):
+        sys.exit("Native integration tests need an isolated engine. Unset Fleet and Daytona credentials first.")
     if path and not (url or key):
         if Path(path).resolve() == (Path.home() / ".vmpal" / "docker.sock").resolve():
             sys.exit("Refusing to test on the default VMPal socket.")

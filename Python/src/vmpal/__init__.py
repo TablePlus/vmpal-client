@@ -1,4 +1,4 @@
-"""Throwaway Linux VMs, run by VMPal on this computer.
+"""Run disposable Linux sandboxes locally or through VMPal Fleet.
 
     from vmpal import Sandbox
 

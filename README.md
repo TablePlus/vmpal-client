@@ -1,14 +1,22 @@
 # VMPal Agent Sandbox
 
-Run a command in a disposable Linux VM, copy out the results and delete the VM. Use the native Python, TypeScript and Go clients locally, or connect an official Daytona SDK to VMPal on your computer or through Fleet.
+Run a command in a disposable Linux VM, copy out the results and delete the VM. The Python and TypeScript packages use the same code locally and through Fleet.
 
 | Where the sandbox runs | Client | Setup |
 | --- | --- | --- |
 | Local Mac or Linux computer | [Python](#python), [TypeScript](#typescript) or [Go](#go) | Start Containers in VMPal. The client finds the local engine automatically. |
-| Local Mac, Windows or Linux computer | [Daytona examples](Examples/Daytona/) in Python, TypeScript and Go | Open **Settings › Sandboxes** in VMPal and add a client. |
-| Computer managed by Fleet | [Daytona examples](Examples/Daytona/) or [workspace CLI](#run-a-git-working-tree) | Enable a host in **Fleet › Sandboxes** and add a client there. |
+| Local Mac, Windows or Linux computer with a client key | [Python](#python), [TypeScript](#typescript) or [Daytona examples](Examples/Daytona/) | Open **Settings › Sandboxes** in VMPal and add a client. |
+| Computer managed by Fleet | [Python](#python), [TypeScript](#typescript), [workspace CLI](#run-a-git-working-tree) or [Daytona examples](Examples/Daytona/) | Enable a host in **Fleet › Sandboxes** and add a client there. |
 
 [Download VMPal](https://vmpal.com/download) and use a version that supports sandboxes. The native clients have no third-party runtime dependencies. The commands below start in the root of this repository.
+
+## Choose where to run
+
+On a Mac or Linux host, leave the sandbox URL and key unset to discover the local engine. For Fleet, [set the client URL and key](Examples/Daytona/#connect-to-vmpal) before starting Python or Node.js. The same examples below run on the selected host.
+
+If you already have a private environment file with `DAYTONA_V2_API_URL` and `DAYTONA_API_KEY`, load it with your runner. For example, use `node --env-file=/path/to/.env example.mjs` (Node 20.6+) or `uv run --env-file /path/to/.env python example.py` in your Python environment. The libraries read the process environment and never search for files with credentials.
+
+Use only one URL and key pair per process. The [connection guide](docs/api.md#connect) explains the alternative variable names, cleanup and file transfers.
 
 ## Python
 
@@ -112,7 +120,7 @@ vmpal-workspace --image python:3.12-slim --output ../sandbox-result -- python -m
 The export includes uncommitted edits and nonignored untracked files. Check the preview for credentials and use `--exclude 'private/*'` for additional exclusions. Use a new output directory outside the project for each run. Review `results.json` and each job’s `run.log` and `changes.patch`. The tool checks the patch against your working tree and leaves it for you to apply.
 
 - Add `--internet` before `--` to enable internet access for image jobs.
-- Add `--daytona` for a VMPal Daytona endpoint. Install `daytona==2.23.0` in the same environment, [set the client URL and key](Examples/Daytona/#connect-to-vmpal) and choose an image with `tar`. With Fleet, the files, commands and output pass through the Fleet server.
+- To send a working tree through Fleet, add `--daytona`, [set the client URL and key](Examples/Daytona/#connect-to-vmpal) and choose an image with `tar`. The CLI requires this flag before sending files to a configured endpoint. Files, commands and output pass through the Fleet server.
 - On Mac, `--vm "CI Mac"` runs the job in a clone of a shut-down VM using the VMPal CLI. VM clones use shared networking.
 
 ## Development

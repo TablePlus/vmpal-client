@@ -1,5 +1,5 @@
 /**
- * Throwaway Linux VMs, run by VMPal on this computer.
+ * Run disposable Linux sandboxes locally or through VMPal Fleet.
  *
  *     import { Sandbox } from "vmpal";
  *

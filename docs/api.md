@@ -1,8 +1,21 @@
 # VMPal sandbox API v1
 
-The native Python, TypeScript and Go libraries use this API on macOS and Linux. For a client created in Settings or the Fleet dashboard, follow the [Daytona examples](../Examples/Daytona/).
+The Python, TypeScript and Go libraries use the native API below for local engines on macOS and Linux. Python and TypeScript also speak VMPal's Daytona-compatible protocol. Go programs can use the [Daytona Go example](../Examples/Daytona/main.go) for a client created in Settings or Fleet.
 
 ## Connect
+
+For Python or TypeScript, choose one configuration before starting the program and keep it unchanged until all sandboxes are closed.
+
+| Target | Environment |
+| --- | --- |
+| Local engine | Leave both URL and key pairs unset. |
+| Fleet | Set `DAYTONA_V2_API_URL=https://vmpal.com/v1/sandbox` and `DAYTONA_API_KEY` from **Fleet › Sandboxes**. You can also use `VMPAL_SANDBOX_URL` ending in `/v1/sandbox` with `VMPAL_SANDBOX_KEY`. |
+| Local client key | Set `DAYTONA_V2_API_URL` to the address shown in **Settings › Sandboxes** (usually `http://127.0.0.1:3986`) and `DAYTONA_API_KEY` to its matching key. |
+| Native API | Set `VMPAL_SANDBOX_URL` ending in `/v1` and `VMPAL_SANDBOX_KEY` from `vmpal sandbox api`. |
+
+The clients reject incomplete or mixed pairs. A failed connection never falls back to the local engine. Use Python's `with` block or a TypeScript `finally` block to delete each sandbox. Client-key sessions have no native hold connection. If the caller crashes, the sandbox stays until its idle or lifetime limit. Copying directories through a client-key endpoint requires `tar` in the sandbox image. The toolbox manages its own log limit, so omit `output_limit` or `outputLimit`.
+
+## Native API
 
 With Containers running, the local client sends `POST /_vmpal/sandbox-api` to the Unix socket in `VMPAL_SANDBOX_SOCKET`, which defaults to `~/.vmpal/docker.sock`. The response contains a loopback `url` ending in `/v1`, a temporary `key` and `api` set to 1. The port and key change when the engine restarts. Clients using automatic discovery can refresh the connection after a refusal or a 401.
 

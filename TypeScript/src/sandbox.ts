@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { CHUNK, SandboxError, client } from "./client.ts";
+import { CHUNK, SandboxError, client, fleetMode, type Write } from "./client.ts";
+import * as fleet from "./fleet.ts";
 import { merge, pack, unpack } from "./tar.ts";
 
 // Under the 30 to 100 s that proxies and MCP clients give an answer.
@@ -20,7 +21,7 @@ export interface CreateOptions {
   idleSeconds?: number;
   /** Seconds after which it goes in any case (43200). */
   lifetimeSeconds?: number;
-  /** Outlive this program, until idleSeconds or lifetimeSeconds. Sandbox.connect finds it again by its id or name. */
+  /** Keep a native sandbox after this program exits. Fleet and Daytona sandboxes always use their time limits. */
   keep?: boolean;
   /** Seconds to wait for it. An image's first use downloads it. */
   timeout?: number;
@@ -71,7 +72,9 @@ export interface SandboxInfo {
   [key: string]: unknown;
 }
 
-interface Answer {
+export interface Answer {
+  truncated?: boolean;
+  frames?: { channel: "stdout" | "stderr"; data: string }[];
   jobId: string;
   state: Result["state"] | "starting" | "running";
   exitCode?: number;
@@ -104,6 +107,7 @@ export class Command {
   readonly id: string;
   readonly command: string[];
   readonly #path: string;
+  readonly #fleet?: fleet.FleetProcess;
   readonly #text = { stdout: "", stderr: "" };
   readonly #offsets = { stdout: 0, stderr: 0 };
   readonly #new: ["stdout" | "stderr", string][] = [];
@@ -111,14 +115,20 @@ export class Command {
   #result: Result | undefined;
 
   /** @internal */
-  constructor(sandbox: string, command: string[], answer: Answer) {
-    this.id = answer.jobId;
+  constructor(sandbox: string, command: string[], answer: Answer | fleet.FleetProcess) {
+    this.id = answer instanceof fleet.FleetProcess ? answer.id : answer.jobId;
     this.command = command;
     this.#path = `${sandbox}/exec/${encodeURIComponent(this.id)}`;
-    this.#take(answer);
+    if (answer instanceof fleet.FleetProcess) this.#fleet = answer;
+    else this.#take(answer);
   }
 
   #take(answer: Answer): void {
+    this.#truncated ||= Boolean(answer.truncated);
+    for (const { channel, data } of answer.frames ?? []) {
+      this.#text[channel] += data;
+      this.#new.push([channel, data]);
+    }
     for (const name of ["stdout", "stderr"] as const) {
       const text = answer[name];
       if (text) {
@@ -141,6 +151,7 @@ export class Command {
   }
 
   async running(): Promise<boolean> {
+    if (!this.#result && this.#fleet) return this.#fleet.running();
     if (!this.#result) this.#take(await client.call("GET", this.#path, { query: this.#offsets, again: true }));
     return !this.#result;
   }
@@ -150,7 +161,8 @@ export class Command {
     for (;;) {
       for (let next = this.#new.shift(); next; next = this.#new.shift()) yield next;
       if (this.#result) return;
-      this.#take(await client.call("GET", this.#path, { query: this.#offsets, wait: WAIT, again: true }));
+      if (this.#fleet) this.#take(await this.#fleet.read());
+      else this.#take(await client.call("GET", this.#path, { query: this.#offsets, wait: WAIT, again: true }));
     }
   }
 
@@ -168,7 +180,9 @@ export class Command {
 
   /** @internal */
   async askToEnd(): Promise<void> {
-    if (!this.#result) await client.call("POST", `${this.#path}/cancel`, { again: true });
+    if (this.#result) return;
+    if (this.#fleet) return this.#fleet.cancel();
+    await client.call("POST", `${this.#path}/cancel`, { again: true });
   }
 }
 
@@ -183,7 +197,8 @@ export class Files {
 
   async read(path: string): Promise<Buffer> {
     const parts: Buffer[] = [];
-    for await (const part of client.download(`${this.#path}/file`, { path })) parts.push(part);
+    const content = fleetMode() ? fleet.read(this.#path, path) : client.download(`${this.#path}/file`, { path });
+    for await (const part of content) parts.push(part);
     return Buffer.concat(parts);
   }
 
@@ -194,9 +209,11 @@ export class Files {
   /** Writes a file, making its folders. */
   async write(path: string, content: string | Uint8Array): Promise<void> {
     const data = typeof content === "string" ? Buffer.from(content) : content;
-    await client.upload(`${this.#path}/file`, { path }, async (write) => {
+    const send = async (write: Write) => {
       for (let start = 0; start < data.length; start += CHUNK) await write(data.subarray(start, start + CHUNK));
-    });
+    };
+    if (fleetMode()) return fleet.write(this.#path, path, send);
+    await client.upload(`${this.#path}/file`, { path }, send);
   }
 
   /**
@@ -209,11 +226,12 @@ export class Files {
     let name = "";
     if (!(await fs.stat(item)).isDirectory()) {
       const target = path.posix.resolve("/workspace", destination);
-      const into = destination.endsWith("/");
+      const into = destination.endsWith("/") || (fleetMode() && destination === "/workspace");
       folder = into ? target : path.posix.dirname(target);
       name = into ? path.basename(path.resolve(source)) : path.posix.basename(target);
       if (!name) throw new TypeError("destination names a file, or a folder with / at its end.");
     }
+    if (fleetMode()) return fleet.upload(this.#path, item, folder, name);
     await client.upload(`${this.#path}/archive`, { path: folder }, (write) => pack(item, name, write));
   }
 
@@ -228,7 +246,8 @@ export class Files {
     // Beside the destination, so the last step is a move on the same drive.
     const staging = await fs.mkdtemp(path.join(parent, ".vmpal-copy-"));
     try {
-      await unpack(client.download(`${this.#path}/archive`, { path: source }), staging);
+      if (fleetMode()) await fleet.download(this.#path, source, staging);
+      else await unpack(client.download(`${this.#path}/archive`, { path: source }), staging);
       const items = await fs.readdir(staging);
       if (items.length !== 1) throw new SandboxError(`The sandbox's archive of ${source} wasn't one item. Nothing was copied.`);
       await merge(path.join(staging, items[0]!), target);
@@ -239,8 +258,8 @@ export class Files {
 }
 
 /**
- * A throwaway Linux VM. Make one with Sandbox.create and `await using`, or call delete: it's also deleted when this program ends
- * in any other way.
+ * A throwaway Linux VM. Use `await using` or call delete when finished. Native sandboxes also end with the program
+ * unless kept. Fleet and Daytona sandboxes stay until deleted or their time limits expire.
  */
 export class Sandbox {
   readonly id: string;
@@ -258,14 +277,17 @@ export class Sandbox {
   static async create(image: string, options: CreateOptions = {}): Promise<Sandbox> {
     const { keep = false, timeout = 600, network = "off", ...rest } = options;
     const deadline = Date.now() + timeout * 1000;
-    let info = await client.call<SandboxInfo>("POST", "/sandboxes", { body: { image, network, ...rest, hold: !keep } });
+    const usingFleet = fleetMode();
+    let info = usingFleet ? await fleet.create(image, options)
+      : await client.call<SandboxInfo>("POST", "/sandboxes", { body: { image, network, ...rest, hold: !keep } });
     const box = new Sandbox(info.id);
     try {
-      if (!keep) box.#hold = client.hold(`${box.#path}/hold`);
+      if (!keep && !usingFleet) box.#hold = client.hold(`${box.#path}/hold`);
       while (info.state === "creating") {
-        const left = Math.floor((deadline - Date.now()) / 1000);
-        if (left < 0) throw new SandboxError(`The sandbox wasn't ready after ${timeout} seconds.`);
-        info = await client.call("GET", box.#path, { wait: Math.max(1, Math.min(WAIT, left)), again: true });
+        const left = deadline - Date.now();
+        if (left <= 0) throw new SandboxError(`The sandbox wasn't ready after ${timeout} seconds.`);
+        info = usingFleet ? await fleet.get(box.#path, Math.ceil(Math.min(35000, left)))
+          : await client.call("GET", box.#path, { wait: Math.max(1, Math.min(WAIT, Math.floor(left / 1000))), again: true });
       }
       if (info.state !== "ready") throw new SandboxError(info.error ?? info.endReason ?? `The sandbox is ${info.state}.`);
     } catch (error) {
@@ -277,15 +299,18 @@ export class Sandbox {
 
   /** A sandbox made elsewhere or with keep, by its id or name. It isn't tied to this program. */
   static async connect(sandbox: string): Promise<Sandbox> {
+    if (fleetMode()) return new Sandbox(await fleet.connect(sandbox));
     return new Sandbox((await client.call<SandboxInfo>("GET", `/sandboxes/${encodeURIComponent(sandbox)}`, { again: true })).id);
   }
 
-  /** This computer's sandboxes. Ended ones stay for an hour (state deleted or failed). */
+  /** Sandboxes visible to this client. */
   static list(): Promise<SandboxInfo[]> {
+    if (fleetMode()) return fleet.list();
     return client.call("GET", "/sandboxes", { again: true });
   }
 
   info(): Promise<SandboxInfo> {
+    if (fleetMode()) return fleet.get(this.#path);
     return client.call("GET", this.#path, { again: true });
   }
 
@@ -296,6 +321,7 @@ export class Sandbox {
 
   async #start(command: string | readonly string[], options: StartOptions, wait: number): Promise<Command> {
     const words = typeof command === "string" ? ["sh", "-c", command] : [...command];
+    if (fleetMode()) return new Command(this.#path, words, await fleet.FleetProcess.start(this.#path, words, options, wait));
     const { cwd, env, user, stdin, timeout = 600, outputLimit } = options;
     // The key lets a request whose answer was lost be sent again without running the command twice.
     const body = { command: words, cwd, env, user, stdin, timeoutSeconds: timeout, outputLimit, idempotencyKey: randomUUID() };

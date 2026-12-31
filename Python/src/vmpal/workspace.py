@@ -12,13 +12,13 @@ import shutil
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import BinaryIO, Sequence
 
-from . import Sandbox, _archive
+from . import Sandbox
+from ._client import fleet_mode
 
 
 @dataclass(frozen=True)
@@ -167,47 +167,16 @@ def _vm_args(job: Job, source: Path, returned: Path, seconds: int) -> list[str]:
 def _image(job: Job, source: Path, returned: Path, log: BinaryIO, args: argparse.Namespace) -> int:
     assert job.image
     if args.daytona:
-        return _daytona(job, source, returned, log, args)
-    if os.getenv("VMPAL_SANDBOX_URL"):
-        raise ValueError("Unset VMPAL_SANDBOX_URL for local workspaces. Use --daytona for remote runs.")
+        if not fleet_mode():
+            raise ValueError("Specify the VMPal client URL and key before using --daytona.")
+    elif os.getenv("VMPAL_SANDBOX_URL") or os.getenv("DAYTONA_V2_API_URL"):
+        raise ValueError("Unset sandbox URLs for local workspaces. Use --daytona for remote runs.")
     with Sandbox.create(job.image, network="internet" if args.internet else "off") as box:
         box.files.upload(source, "/workspace/project")
         result = box.exec(job.command, cwd="/workspace/project", timeout=args.timeout)
         log.write((result.stdout + result.stderr).encode())
         box.files.download("/workspace/project", returned)
         return result.exit_code if result.exit_code is not None else 125
-
-
-def _daytona(job: Job, source: Path, returned: Path, log: BinaryIO, args: argparse.Namespace) -> int:
-    from daytona import Daytona
-
-    if not os.getenv("DAYTONA_V2_API_URL") or not os.getenv("DAYTONA_API_KEY"):
-        raise ValueError("Specify DAYTONA_V2_API_URL and DAYTONA_API_KEY explicitly.")
-    base = "/workspace/project"
-    archive = returned.parent / "project.tar"
-    with tarfile.open(archive, "w") as tar:
-        tar.add(source, arcname=".")
-    with Daytona() as client:
-        network = {} if args.internet else {"network_policy": {"block_all": True}}
-        box = client.v2.create(job.image, **network)
-        try:
-            if box.state != "started":
-                box.wait(timeout=240)
-            box.fs.mkdir(base)
-            box.fs.upload_file(archive, "/tmp/in.tar")
-            if box.exec(argv=["tar", "-xf", "/tmp/in.tar", "-C", base]).exit_code:
-                raise ValueError("The image needs tar to open a workspace.")
-            result = box.exec(argv=list(job.command), cwd=base, execution_timeout=args.timeout)
-            log.write((result.stdout + result.stderr).encode())
-            if box.exec(argv=["tar", "-cf", "/tmp/out.tar", "-C", base, "."]).exit_code:
-                raise ValueError("Could not collect the guest's changes.")
-            box.fs.download_file("/tmp/out.tar", archive)
-        finally:
-            box.delete()
-    returned.mkdir()
-    with archive.open("rb") as stream:
-        _archive.unpack(iter(lambda: stream.read(65536), b""), returned)
-    return result.exit_code if result.exit_code is not None else 125
 
 
 def _run(job: Job, source: Path, options: argparse.Namespace, output: Path) -> dict:
@@ -248,7 +217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--output", type=Path, help="New directory outside the project for patches, logs and report")
     ap.add_argument("--dry-run", action="store_true", help="List files and targets without running or sending anything")
     ap.add_argument("--exclude", action="append", default=[], metavar="PATTERN", help="Exclude extra paths, repeatable")
-    ap.add_argument("--daytona", action="store_true", help="Send image jobs to the configured Daytona v2 endpoint")
+    ap.add_argument("--daytona", action="store_true", help="Send image jobs to the configured VMPal client endpoint (local or Fleet)")
     ap.add_argument("--internet", action="store_true", help="Enable internet for Linux images. VM clones use shared networking.")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     options = ap.parse_args(argv)

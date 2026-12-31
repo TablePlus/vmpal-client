@@ -1,6 +1,7 @@
+import { randomUUID } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
-import type { Socket } from "node:net";
+import { isIPv4, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -104,6 +105,46 @@ async function answer(response: http.IncomingMessage): Promise<unknown> {
   return body.length ? JSON.parse(body.toString()) : {};
 }
 
+function endpoint(url: string, key: string, local = false, variable = "VMPAL_SANDBOX_URL"): Address {
+  const invalid = local ? "VMPal returned an invalid local sandbox endpoint." : "Invalid " + variable + ".";
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new SandboxError(invalid);
+  }
+  if (typeof url !== "string" || typeof key !== "string" || !key || !/^https?:\/\/[^/?#@]+(?:\/|$)/i.test(url) ||
+      /[\s\\\x00-\x1f\x7f]|%(?![0-9a-f]{2})/i.test(url) || !parsed.hostname || parsed.port === "0" || parsed.search || parsed.hash) {
+    throw new SandboxError(invalid);
+  }
+  if (local) {
+    const loopback = parsed.hostname === "[::1]" || (isIPv4(parsed.hostname) && parsed.hostname.startsWith("127."));
+    if (!loopback || parsed.protocol !== "http:" || parsed.pathname !== "/v1") throw new SandboxError(invalid);
+  }
+  return { url: url.replace(/\/+$/, ""), key };
+}
+
+/** Keep credentials paired. Never fall back to another host on a configuration error. */
+function configured(): (Address & { fleet: boolean }) | undefined {
+  const { VMPAL_SANDBOX_URL: url, VMPAL_SANDBOX_KEY: key, DAYTONA_V2_API_URL: address, DAYTONA_API_KEY: token } = process.env;
+  if (url || key) {
+    if (address || token) throw new SandboxError("Choose either VMPAL_SANDBOX_URL or DAYTONA_V2_API_URL and its matching key.");
+    if (!url || !key) throw new SandboxError("Set VMPAL_SANDBOX_URL and VMPAL_SANDBOX_KEY together.");
+    const checked = endpoint(url, key);
+    return { ...checked, fleet: checked.url.endsWith("/v1/sandbox") };
+  }
+  if (address || token) {
+    if (!address || !token) throw new SandboxError("Set DAYTONA_V2_API_URL and DAYTONA_API_KEY together.");
+    return { ...endpoint(address, token, false, "DAYTONA_V2_API_URL"), fleet: true };
+  }
+  return undefined;
+}
+
+/** Fleet and local client keys use the same Daytona-compatible API. */
+export function fleetMode(): boolean {
+  return configured()?.fleet ?? false;
+}
+
 async function askEngine(): Promise<Address> {
   if (process.platform === "win32") throw new VMPalNotRunning("For Windows hosts, use a Daytona SDK with a VMPal sandbox client key.");
   const socketPath = process.env.VMPAL_SANDBOX_SOCKET || path.join(os.homedir(), ".vmpal", "docker.sock");
@@ -121,7 +162,9 @@ async function askEngine(): Promise<Address> {
   }
   if (response.statusCode === 404) throw new SandboxError("This VMPal has no sandbox API yet: update VMPal, then try again.", 404);
   if (response.statusCode !== 200) throw failure(response.statusCode ?? 0, body);
-  return JSON.parse(body.toString()) as Address;
+  const found = JSON.parse(body.toString());
+  if (found?.api !== 1) throw new SandboxError("VMPal returned an invalid local sandbox endpoint.");
+  return endpoint(found.url, found.key, true);
 }
 
 function dropped(error: unknown): SandboxError {
@@ -130,17 +173,13 @@ function dropped(error: unknown): SandboxError {
   return new SandboxError(`The connection to VMPal dropped: ${message || errorCode(error)}`, 0, { cause: error });
 }
 
-/** The sandbox API (docs/api.md): VMPAL_SANDBOX_URL and VMPAL_SANDBOX_KEY, else this computer's VMPal. */
+/** Use an explicit client endpoint or discover this computer's VMPal. */
 class Client {
   #found: Promise<Address> | undefined;
 
   async #address(stale?: Address): Promise<Address> {
-    const url = process.env.VMPAL_SANDBOX_URL;
-    const key = process.env.VMPAL_SANDBOX_KEY;
-    if (url) {
-      if (!key) throw new SandboxError("VMPAL_SANDBOX_URL is set without VMPAL_SANDBOX_KEY.");
-      return { url, key };
-    }
+    const explicit = configured();
+    if (explicit) return explicit;
     const known = await this.#found?.catch(() => undefined);
     if (known && !(stale && known.url === stale.url && known.key === stale.key)) return known;
     const asked = askEngine();
@@ -194,7 +233,9 @@ class Client {
   async call<T>(
     method: string,
     path: string,
-    { query, body, wait = 0, again = false }: { query?: Query; body?: unknown; wait?: number; again?: boolean } = {},
+    { query, body, wait = 0, again = false, timeoutMs }: {
+      query?: Query; body?: unknown; wait?: number; again?: boolean; timeoutMs?: number;
+    } = {},
   ): Promise<T> {
     const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
     const headers: Record<string, string | number> = data
@@ -209,7 +250,7 @@ class Client {
           path,
           query: wait ? { ...query, wait } : query,
           headers,
-          timeout: (wait + 60) * 1000,
+          timeout: Math.min((wait + 60) * 1000, Math.max(1, timeoutMs ?? Infinity)),
           send: data ? (write) => write(data) : undefined,
         });
         return (await answer(response)) as T;
@@ -219,21 +260,30 @@ class Client {
     }
   }
 
-  /** PUTs what send gives to its argument, as it comes. */
-  async upload(path: string, query: Query, send: (write: Write) => Promise<void>): Promise<void> {
+  /** Stream raw data to the native API or a single multipart file to the toolbox. */
+  async upload(path: string, query: Query, send: (write: Write) => Promise<void>, multipart = false): Promise<void> {
+    const headers: Record<string, string> = { "Transfer-Encoding": "chunked" };
+    const boundary = multipart ? randomUUID() : undefined;
+    if (boundary) headers["Content-Type"] = "multipart/form-data; boundary=" + boundary;
     let ours: unknown;
     try {
       const response = await this.open({
-        method: "PUT",
+        method: multipart ? "POST" : "PUT",
         path,
         query,
-        headers: { "Transfer-Encoding": "chunked" },
+        headers,
         timeout: 600_000,
-        send: (write) =>
-          send(write).catch((error) => {
+        send: async (write) => {
+          if (boundary) {
+            await write(Buffer.from("--" + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="upload"\r\n' +
+              "Content-Type: application/octet-stream\r\n\r\n"));
+          }
+          await send(write).catch((error) => {
             ours = error;
             throw error;
-          }),
+          });
+          if (boundary) await write(Buffer.from("\r\n--" + boundary + "--\r\n"));
+        },
       });
       await answer(response);
     } catch (error) {

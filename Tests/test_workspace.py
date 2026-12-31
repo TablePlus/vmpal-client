@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -37,6 +38,22 @@ class WorkspaceTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as captured:
             result = ws.main(self.args + args)
         return result, json.loads(captured.getvalue())
+
+    def test_remote_workspace_needs_explicit_opt_in(self):
+        with mock.patch.dict(os.environ, {"DAYTONA_V2_API_URL": "https://example.invalid/v1/sandbox",
+                                          "DAYTONA_API_KEY": "test"}), mock.patch.object(ws.Sandbox, "create") as create:
+            status, report = self.run_job(self.target)
+            create.assert_not_called()
+            self.assertNotEqual(status, 0)
+            self.assertIn("--daytona", report["results"][0]["error"])
+
+    def test_explicit_remote_never_falls_back_to_local(self):
+        empty = {name: "" for name in ("DAYTONA_V2_API_URL", "DAYTONA_API_KEY", "VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY")}
+        with mock.patch.dict(os.environ, empty), mock.patch.object(ws.Sandbox, "create") as create:
+            status, report = self.run_job(["--daytona", *self.target])
+            create.assert_not_called()
+            self.assertNotEqual(status, 0)
+            self.assertIn("URL and key", report["results"][0]["error"])
 
     def test_preview(self):
         for name in [".env.dev", "user.key", "id_rsa", ".npmrc", "skip.txt"]:

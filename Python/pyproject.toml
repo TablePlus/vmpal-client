@@ -5,7 +5,8 @@ build-backend = "hatchling.build"
 [project]
 name = "vmpal"
 version = "0.1.0"
-description = "Throwaway Linux VMs for coding agents, run by VMPal on this computer"
+description = "Run disposable Linux sandboxes locally or through VMPal Fleet"
+readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
 
@@ -14,6 +15,7 @@ vmpal-workspace = "vmpal.workspace:main"
 
 [project.urls]
 Homepage = "https://vmpal.com"
+Repository = "https://github.com/TablePlus/vmpal-client"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/vmpal"]

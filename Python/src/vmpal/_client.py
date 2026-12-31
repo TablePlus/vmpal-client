@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import os
+import re
 import socket
 import threading
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -39,6 +42,47 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self._path)
 
 
+def _endpoint(url: str, key: str, *, local: bool = False, variable: str = "VMPAL_SANDBOX_URL") -> tuple[str, str]:
+    invalid = "VMPal returned an invalid local sandbox endpoint." if local else f"Invalid {variable}."
+    if not isinstance(url, str) or not isinstance(key, str) or not key:
+        raise SandboxError(invalid)
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None
+                or parts.port == 0 or parts.query or parts.fragment or re.search(r"[\s\\\x00-\x1f\x7f]|%(?![0-9a-fA-F]{2})", url)):
+            raise SandboxError(invalid)
+        if local and (parts.scheme != "http" or parts.path != "/v1" or not ipaddress.ip_address(parts.hostname).is_loopback):
+            raise SandboxError(invalid)
+    except ValueError:
+        raise SandboxError(invalid) from None
+    return url.rstrip("/"), key
+
+
+def _configured() -> Optional[tuple[str, str, bool]]:
+    """Keep credentials paired. Never fall back to another host on a configuration error."""
+    url, key = os.getenv("VMPAL_SANDBOX_URL"), os.getenv("VMPAL_SANDBOX_KEY")
+    address, token = os.getenv("DAYTONA_V2_API_URL"), os.getenv("DAYTONA_API_KEY")
+    if url or key:
+        if address or token:
+            raise SandboxError("Choose either VMPAL_SANDBOX_URL or DAYTONA_V2_API_URL and its matching key.")
+        if not url or not key:
+            raise SandboxError("Set VMPAL_SANDBOX_URL and VMPAL_SANDBOX_KEY together.")
+        url, key = _endpoint(url, key)
+        return url, key, url.endswith("/v1/sandbox")
+    if address or token:
+        if not address or not token:
+            raise SandboxError("Set DAYTONA_V2_API_URL and DAYTONA_API_KEY together.")
+        address, token = _endpoint(address, token, variable="DAYTONA_V2_API_URL")
+        return address, token, True
+    return None
+
+
+def fleet_mode() -> bool:
+    """Fleet and local client keys use the same Daytona-compatible API."""
+    configured = _configured()
+    return bool(configured and configured[2])
+
+
 def _ask_engine() -> tuple[str, str]:
     path = os.environ.get("VMPAL_SANDBOX_SOCKET") or str(Path.home() / ".vmpal" / "docker.sock")
     if not hasattr(socket, "AF_UNIX"):
@@ -57,7 +101,9 @@ def _ask_engine() -> tuple[str, str]:
     if response.status != 200:
         raise SandboxError(_message(response.status, body), response.status)
     answer = json.loads(body)
-    return answer["url"], answer["key"]
+    if not isinstance(answer, dict) or answer.get("api") != 1:
+        raise SandboxError("VMPal returned an invalid local sandbox endpoint.")
+    return _endpoint(answer.get("url", ""), answer.get("key", ""), local=True)
 
 
 def _message(status: int, body: bytes) -> str:
@@ -68,18 +114,16 @@ def _message(status: int, body: bytes) -> str:
 
 
 class Client:
-    """The sandbox API (docs/api.md): VMPAL_SANDBOX_URL and VMPAL_SANDBOX_KEY, else this computer's VMPal."""
+    """Use an explicit client endpoint or discover this computer's VMPal."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._found: Optional[tuple[str, str]] = None
 
     def _address(self, stale: Optional[tuple[str, str]] = None) -> tuple[str, str]:
-        url, key = os.environ.get("VMPAL_SANDBOX_URL"), os.environ.get("VMPAL_SANDBOX_KEY")
-        if url:
-            if not key:
-                raise SandboxError("VMPAL_SANDBOX_URL is set without VMPAL_SANDBOX_KEY.")
-            return url, key
+        configured = _configured()
+        if configured:
+            return configured[0], configured[1]
         with self._lock:
             if self._found is None or self._found == stale:
                 self._found = _ask_engine()
@@ -171,14 +215,29 @@ class Client:
             raise SandboxError(_message(response.status, body), response.status)
         return json.loads(body) if body.strip() else {}
 
-    def upload(self, path: str, query: dict[str, Any], write: Callable[[Callable[[bytes], None]], None]) -> Any:
-        """PUTs what write gives to its argument, as it comes."""
+    def upload(self, path: str, query: dict[str, Any], write: Callable[[Callable[[bytes], None]], None],
+               *, multipart: bool = False) -> Any:
+        """Stream raw data to the native API or a single multipart file to the toolbox."""
+        headers = {"Transfer-Encoding": "chunked"}
+        if multipart:
+            boundary = uuid.uuid4().hex
+            headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+
         def send(connection: http.client.HTTPConnection) -> None:
-            write(lambda data: connection.send(b"%x\r\n%b\r\n" % (len(data), data)) if data else None)
+            def chunk(data: bytes) -> None:
+                if data:
+                    connection.send(b"%x\r\n%b\r\n" % (len(data), data))
+
+            if multipart:
+                chunk((f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="upload"\r\n'
+                       'Content-Type: application/octet-stream\r\n\r\n').encode())
+            write(chunk)
+            if multipart:
+                chunk(f"\r\n--{boundary}--\r\n".encode())
             connection.send(b"0\r\n\r\n")
 
         try:
-            connection, response = self.open("PUT", path, query, {"Transfer-Encoding": "chunked"}, 600, send)
+            connection, response = self.open("POST" if multipart else "PUT", path, query, headers, 600, send)
             try:
                 return self.answer(response)
             finally:
