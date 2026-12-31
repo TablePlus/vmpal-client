@@ -12,7 +12,9 @@ Select a target before starting your program. The [workspace CLI](#run-a-git-wor
 | --- | --- | --- |
 | Local discovery on macOS or Linux | [Python](#python), [TypeScript](#typescript) or [Go](#go) | Start Containers in VMPal. Leave the sandbox URL and key unset. |
 | Local client on Windows, macOS or Linux | Python or TypeScript | In **Settings › Sandboxes**, allow programs to create sandboxes and choose **Add Client**. Set `VMPAL_V1_API_URL` to the displayed URL (usually `http://127.0.0.1:39868`) and `VMPAL_API_KEY` to the key VMPal shows once. |
-| Fleet | Python or TypeScript | Have an administrator enable a computer in **Fleet › Sandboxes** and choose **Add Client**. Set `VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox` and `VMPAL_API_KEY` to the key from Fleet. Commands, files and output pass through the Fleet server. |
+| Fleet | Python or TypeScript | In **Fleet › Sandboxes**, an administrator chooses **Add Client** and selects computers. Set `VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox` and `VMPAL_API_KEY` to the key from Fleet. Commands, files and output pass through the Fleet server. |
+
+A Fleet client needs at least one assigned computer to create a sandbox. To assign one later, choose **Add Computer** on the client card. Confirm if prompted to turn on sandboxes. No client ID is required. **Rotate Key** immediately invalidates the old key. Copy the replacement once and update `VMPAL_API_KEY` in every program using this client.
 
 For a client key, set both variables in the calling process. Mixed or incomplete pairs are rejected. Keep the key out of source code, shell history, logs and the sandbox. If you use a private environment file, load it with your runner. The SDKs read the process environment.
 

@@ -5,7 +5,9 @@ Each example uses the official Daytona SDK 2.23.0 to create a Linux VM, print `4
 ## Connect to VMPal
 
 - **Local** — In VMPal, open **Settings › Sandboxes**. Turn on Containers if prompted, allow programs to create sandboxes and choose **Add Client**.
-- **Fleet** — An administrator opens **Sandboxes** in the Fleet dashboard, enables a compatible computer and chooses **Add Client**. Commands, files and output pass through the Fleet server.
+- **Fleet** — In **Fleet › Sandboxes**, an administrator chooses **Add Client** and selects computers. Commands, files and output pass through the Fleet server.
+
+A Fleet client needs at least one assigned computer to create a sandbox. Use **Add Computer** on its card to assign one later and confirm if prompted to turn on sandboxes. No client ID is required. **Rotate Key** invalidates the old key immediately. Copy the new key and update `DAYTONA_API_KEY` in every program using this client.
 
 Set both Daytona variables in the example process. Use the URL and matching key issued by VMPal. The examples stop if either variable is missing.
 

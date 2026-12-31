@@ -10,13 +10,36 @@ With VMPal SDK 0.2.0 or later, [Python](../Examples/VMPal/example.py) and [TypeS
 | --- | --- |
 | Local discovery on macOS or Linux | Start Containers in VMPal. Leave sandbox URLs and keys unset. |
 | Local client on Windows, macOS or Linux | Open **Settings › Sandboxes › Add Client**. Set `VMPAL_V1_API_URL` to the URL shown there (usually `http://127.0.0.1:39868`) and `VMPAL_API_KEY` to the key from VMPal. |
-| Fleet | Enable a computer in **Fleet › Sandboxes** and choose **Add Client**. Set `VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox` and `VMPAL_API_KEY` to the Fleet client key. |
+| Fleet | In **Fleet › Sandboxes**, an administrator chooses **Add Client** and selects computers. Set `VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox` and `VMPAL_API_KEY` to the Fleet client key. |
 
 Set the URL and key in the calling process. VMPal shows the key once. Keep it out of logs, shell history, source code and the sandbox. The SDKs reject mixed or incomplete pairs. A connection failure never falls back to local discovery.
 
 Use Python’s `with` block or a TypeScript `finally` block to delete each sandbox. Client-key sessions have no native hold connection. If the caller crashes, the sandbox stays until its idle or lifetime limit. Copying directories through a client-key endpoint requires `tar` in the sandbox image. The toolbox manages its own log limit, so omit `output_limit` or `outputLimit`.
 
 For `vmpal-workspace`, pass `--client` to send files to a configured local or Fleet client. Review the [working tree export](../README.md#run-a-git-working-tree) before sending any files.
+
+### Fleet computers and keys
+
+Fleet chooses one assigned computer per sandbox. You can create a client without computers, but it cannot create sandboxes until you assign one. Choose **Add Computer** on its card and confirm if prompted to turn on sandboxes. Your program needs only the URL and key. No client ID is required.
+
+**Rotate Key** immediately revokes the old key, including for queued requests. Copy the new key before closing the dialog. Update `VMPAL_API_KEY` in each calling program or `DAYTONA_API_KEY` for the official Daytona SDK. Assigned computers and running sandboxes stay in place.
+
+When all eligible computers are at capacity, Fleet queues a create request for up to 30 seconds. A shorter request timeout can end the wait sooner. If capacity is still unavailable or the queue is full, Fleet returns `HTTP 429`. Invalid authentication, missing secrets and offline computers alone do not trigger a wait.
+
+### Shared service credentials
+
+An administrator saves each secret once per computer, with a variable name, value and one exact HTTPS domain. Any local or Fleet client authorized on that computer can request the secret by name. Keep the service token on the host and the VMPal client key in the calling program.
+
+The Python and TypeScript `Sandbox.create` methods have no `secrets` option. Use the [client-key HTTP API](https://vmpal.com/docs/containers/sandboxes#use-a-service-credential) to request a secret explicitly. For example, include these fields with your image in `POST /sandboxes` at `VMPAL_V1_API_URL`.
+
+```json
+{
+  "network_policy": {"block_all": true, "allow_domains": ["api.github.com"]},
+  "secrets": ["GITHUB_TOKEN"]
+}
+```
+
+The sandbox receives a placeholder in `GITHUB_TOKEN`. The HTTPS gateway substitutes the token only when the destination matches the saved domain and the sandbox’s network policy allows it.
 
 ### Migrating from 0.1.0
 
