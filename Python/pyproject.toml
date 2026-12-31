@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vmpal"
+version = "0.1.0"
+description = "Throwaway Linux VMs for coding agents, run by VMPal on this computer"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+vmpal-workspace = "vmpal.workspace:main"
+
+[project.urls]
+Homepage = "https://vmpal.com"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vmpal"]

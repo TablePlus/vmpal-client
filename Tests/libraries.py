@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""The same checks for the Python and TypeScript libraries, through driver.py and driver.ts.
+
+libraries.py (--offline | --disposable) [python] [typescript]. Offline checks need no VMPal.
+Integration checks create and delete sandboxes on a test engine configured as in api.py.
+NODE names a Node.js that runs TypeScript (22.18 and newer)."""
+import base64
+import contextlib
+import hashlib
+import http.server
+import io
+import json
+import os
+import queue
+import signal
+import socketserver
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from checks import GONE_SECONDS, IMAGE, MEMORY_MB, check, run, until
+
+HERE = Path(__file__).resolve().parent
+COMMANDS = {"python": [sys.executable, str(HERE / "driver.py")],
+            "typescript": [os.environ.get("NODE", "node"), "--disable-warning=ExperimentalWarning", str(HERE / "driver.ts")]}
+
+
+class Failed(Exception):
+    def __init__(self, answer):
+        super().__init__(answer["error"])
+        self.kind, self.status, self.result = answer["kind"], answer["status"], answer.get("result")
+
+
+class Program:
+    """A program that uses the library, which the checks can kill."""
+
+    def __init__(self, language, **environment):
+        given = {**os.environ, **environment}
+        if environment:  # Its own server's, not the real engine's
+            for name in ("VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY", "VMPAL_SANDBOX_SOCKET"):
+                if name not in environment:
+                    given.pop(name, None)
+        self.process = subprocess.Popen(COMMANDS[language], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=given)
+        self.pid = json.loads(self.process.stdout.readline())["ready"]
+        self.answers, self.count, self.lock, self.ended = {}, 0, threading.Lock(), False
+        self.crash = {"error": f"the {language} program ended", "kind": "Crash", "status": None}
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.process.stdout:
+            answer = json.loads(line)
+            self.answers[answer["id"]].put(answer)
+        with self.lock:
+            self.ended = True
+            for waiting in self.answers.values():
+                waiting.put(self.crash)
+
+    def begin(self, op, **call):
+        with self.lock:
+            self.count += 1
+            number = self.count
+            self.answers[number] = queue.Queue()
+            if self.ended:
+                self.answers[number].put(self.crash)
+                return self.answers[number]
+            self.process.stdin.write(json.dumps({"op": op, "id_": number, **call}) + "\n")
+            self.process.stdin.flush()
+        return self.answers[number]
+
+    def __call__(self, op, seconds=90, **call):
+        answer = self.begin(op, **call).get(timeout=seconds)
+        if "error" in answer:
+            raise Failed(answer)
+        return answer["value"]
+
+    def fails(self, op, **call):
+        try:
+            self(op, **call)
+        except Failed as failed:
+            if failed.kind == "Crash":
+                raise
+            return failed
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.process.kill()
+        self.process.wait()
+
+
+def tree(folder):
+    """What's in a folder: each path's kind, mode, and contents or link."""
+    found = {}
+    for path in sorted(Path(folder).rglob("*")):
+        info = path.lstat()
+        name = str(path.relative_to(folder))
+        if stat.S_ISLNK(info.st_mode):
+            found[name] = ("link", os.readlink(path))
+        elif stat.S_ISDIR(info.st_mode):
+            found[name] = ("folder", stat.S_IMODE(info.st_mode))
+        else:
+            found[name] = ("file", stat.S_IMODE(info.st_mode), hashlib.sha256(path.read_bytes()).hexdigest(), int(info.st_mtime))
+    return found
+
+
+def differences(one, other):
+    return {name: (one.get(name), other.get(name)) for name in one.keys() | other.keys() if one.get(name) != other.get(name)}
+
+
+def make_tree(folder):
+    folder = Path(folder)
+    deep = folder / ("d" * 80) / ("e" * 80) / ("f" * 80)
+    deep.mkdir(parents=True)
+    (deep / "deep.txt").write_text("deep")
+    (folder / ("n" * 180)).write_text("long name")
+    (folder / "exactly-a-hundred".ljust(100, "x")).write_text("100")
+    (folder / "caf\u00e9 \u65e5\u672c \U0001f600.txt").write_text("name")
+    (folder / "a\nb 'c' \"d\" $e").write_text("odd name")
+    (folder / "empty").write_bytes(b"")
+    (folder / "empty folder").mkdir()
+    (folder / "big.bin").write_bytes(os.urandom(3_000_001))
+    (folder / "run.sh").write_text("#!/bin/sh\necho ran\n")
+    (folder / "run.sh").chmod(0o755)
+    (folder / "private").write_text("private")
+    (folder / "private").chmod(0o600)
+    (folder / "to-file").symlink_to("run.sh")
+    (folder / "to-nothing").symlink_to("not/there")
+    (folder / "to-outside").symlink_to("/etc/hostname")
+    (folder / "to-long").symlink_to("l" * 150)
+    for number, path in enumerate(folder.rglob("*")):  # Whole seconds: formats round the rest differently
+        os.utime(path, (1_600_000_000 + number, 1_600_000_000 + number), follow_symlinks=False)
+    return folder
+
+
+@contextlib.contextmanager
+def scratch():
+    with tempfile.TemporaryDirectory(prefix="vmpal sdk ") as folder:
+        yield Path(os.path.realpath(folder))
+
+
+# With an engine
+
+def commands(language):
+    with Program(language) as program:
+        box = program("create", image=IMAGE, options={"memoryMB": MEMORY_MB})
+        ended = program("exec", box=box, command="echo out; echo err >&2; exit 7")
+        check((ended["ok"], ended["exitCode"], ended["stdout"], ended["stderr"], ended["state"]) == (False, 7, "out\n", "err\n", "failed"),
+              f"{language}: a command's status and output", ended)
+        ended = program("exec", box=box, command=["printf", "%s|", "a b", "$HOME", "c'd"])
+        check(ended["ok"] and ended["stdout"] == "a b|$HOME|c'd|", f"{language}: a list isn't read by a shell", ended)
+        ended = program("exec", box=box, command="pwd; echo $WHO; cat", options={"cwd": "/tmp", "env": {"WHO": "caf\u00e9"}, "stdin": "in"})
+        check(ended["stdout"] == "/tmp\ncaf\u00e9\nin", f"{language}: folder, variables and input", ended)
+        ended = program("exec", box=box, command="echo a; sleep 0.4; echo b >&2; sleep 0.4; echo c", options={"stream": True})
+        check(ended["pieces"] == [["stdout", "a\n"], ["stderr", "b\n"], ["stdout", "c\n"]] and ended["stdout"] == "a\nc\n",
+              f"{language}: output as it comes", ended)
+        ended = program("exec", box=box, command="sleep 30", options={"timeout": 1})
+        check(ended["state"] == "timedOut" and not ended["ok"], f"{language}: its time limit", ended)
+        ended = program("exec", box=box, command="sleep 27; echo late")
+        check(ended["stdout"] == "late\n", f"{language}: a command longer than one wait", ended)
+        ended = program("exec", box=box, command="yes | head -c 3000000 | tr -d '\\n' | wc -c; yes 0123456789 | head -n 60000")
+        check(ended["ok"] and len(ended["stdout"]) == 8 + 660_000 and not ended["truncated"], f"{language}: long output is whole",
+              (len(ended["stdout"]), ended["truncated"]))
+        failed = program.fails("exec", box=box, command="echo why >&2; exit 3", options={"check": True})
+        check(failed and failed.kind == "CommandFailed" and "why" in str(failed) and failed.result["exitCode"] == 3, f"{language}: check", failed)
+
+        command = program("start", box=box, command="echo started; sleep 60")
+        check(program("running", id=command) is True, f"{language}: started, and running")
+        ended = program("cancel", id=command)
+        check(ended["state"] == "cancelled" and ended["stdout"] == "started\n", f"{language}: cancelled", ended)
+        check(program("running", id=command) is False and program("wait", id=command) == ended, f"{language}: it stays ended")
+
+        waiting = [program.begin("exec", box=box, command=f"sleep 1; echo {number}") for number in range(20)]
+        start = time.monotonic()
+        outputs = [each.get(timeout=60)["value"]["stdout"] for each in waiting]
+        check(outputs == [f"{number}\n" for number in range(20)] and time.monotonic() - start < 15, f"{language}: 20 commands at once", outputs)
+
+        program("delete", box=box)
+        program("delete", box=box)
+        check(all(each["id"] != box for each in program("list")), f"{language}: deleted, twice without an error")
+        failed = program.fails("exec", box=box, command="true")
+        check(failed and failed.kind == "SandboxError" and failed.status == 404, f"{language}: a command in one that's gone", failed)
+        failed = program.fails("create", image="alpine:no-such-tag-here")
+        check(failed and failed.kind == "SandboxError" and len(str(failed)) > 20, f"{language}: an image that isn't there", failed)
+        failed = program.fails("create", image=IMAGE, options={"cpus": 9999})
+        check(failed and failed.status == 400, f"{language}: more CPUs than allowed", failed)
+
+
+def files(language):
+    with Program(language) as program, scratch() as folder:
+        box = program("create", image=IMAGE, options={"memoryMB": MEMORY_MB})
+        source = make_tree(folder / "source")
+        program("upload", box=box, **{"from": str(source)})
+        names = program("exec", box=box, command="find . -mindepth 1 -print0 | sort -z | tr '\\0' '\\001'", options={"cwd": "/workspace"})["stdout"]
+        check(set(names.split("\1")) - {""} == {f"./{name}" for name in tree(source)}, f"{language}: every name arrives as it is",
+              set(names.split("\1")) ^ {f"./{name}" for name in tree(source)})
+        check(program("exec", box=box, command="./run.sh && ./to-file")["stdout"] == "ran\nran\n", f"{language}: programs still run")
+        program("download", box=box, **{"from": "/workspace", "to": str(folder / "made" / "back")})
+        check(tree(source) == tree(folder / "made" / "back"), f"{language}: a folder there and back is the same",
+              differences(tree(source), tree(folder / "made" / "back")))
+
+        target = folder / "target"
+        (target / "empty folder").mkdir(parents=True)
+        (target / "empty folder" / "mine").write_text("mine")
+        (target / "run.sh").write_text("old")
+        program("download", box=box, **{"from": "/workspace", "to": str(target)})
+        check((target / "empty folder" / "mine").read_text() == "mine" and "ran" in (target / "run.sh").read_text(),
+              f"{language}: a download joins what's there, and replaces files")
+        (target / "outside").symlink_to(folder / "source")
+        program("exec", box=box, command="mkdir -p /srv/tricky/outside && echo owned > /srv/tricky/outside/run.sh && echo x > /srv/tricky/first")
+        before = tree(target)
+        failed = program.fails("download", box=box, **{"from": "/srv/tricky", "to": str(target)})
+        check(failed and "nothing was copied" in str(failed) and tree(target) == before and "ran" in (source / "run.sh").read_text(),
+              f"{language}: a download never goes through a link on this computer", failed)
+        program("exec", box=box, command="mkdir -p /srv/clash && cd /srv/clash && echo 1 > Same && echo 2 > same")
+        failed = program.fails("download", box=box, **{"from": "/srv/clash", "to": str(folder / "clash")})
+        if (folder / "SOURCE").exists():
+            check(failed and "case" in str(failed) and not (folder / "clash").exists(), f"{language}: names that differ only in case", failed)
+        else:
+            check(failed is None and len(tree(folder / "clash")) == 2, f"{language}: names that differ only in case", failed)
+
+        for to, place in (("one.sh", "/workspace/one.sh"), ("/opt/tools/two.sh", "/opt/tools/two.sh"), ("/opt/tools/", "/opt/tools/run.sh")):
+            program("upload", box=box, to=to, **{"from": str(source / "to-file" if to == "one.sh" else source / "run.sh")})
+            check(program("exec", box=box, command=[place])["stdout"] == "ran\n", f"{language}: a file as {to}")
+        program("download", box=box, **{"from": "one.sh", "to": str(folder / "new" / "renamed.sh")})
+        check((folder / "new" / "renamed.sh").read_bytes() == (source / "run.sh").read_bytes(), f"{language}: a file comes back under another name")
+        (folder / "nothing").mkdir()
+        program("upload", box=box, to="/srv/nothing", **{"from": str(folder / "nothing")})
+        check(program("exec", box=box, command="ls -A /srv/nothing")["ok"], f"{language}: an empty folder")
+
+        data = os.urandom(1_000_000)
+        program("write", box=box, path="a/b/\u65e5\u672c.bin", data=base64.b64encode(data).decode())
+        check(base64.b64decode(program("read", box=box, path="/workspace/a/b/\u65e5\u672c.bin")) == data, f"{language}: a file written and read")
+        failed = program.fails("read", box=box, path="none")
+        check(failed and failed.status == 404, f"{language}: reading nothing", failed)
+        check(program.fails("upload", box=box, to="/x", **{"from": str(folder / "none")}), f"{language}: uploading nothing")
+        failed = program.fails("download", box=box, **{"from": "none", "to": str(folder / "none")})
+        check(failed and failed.status == 404 and not (folder / "none").exists(), f"{language}: downloading nothing", failed)
+        check(not list(folder.rglob(".vmpal-copy-*")), f"{language}: nothing is left beside a download")
+        program("delete", box=box)
+
+
+def state(watcher, box):
+    return next((each["state"] for each in watcher("list") if each["id"] == box), "gone")
+
+
+def life(language):
+    with Program(language) as watcher, Program(language) as killed, Program(language) as ended, Program(language) as stopped, Program(language) as kept:
+        small = {"memoryMB": MEMORY_MB}
+        boxes = {name: program("create", image=IMAGE, options=small) for name, program in (("killed", killed), ("ended", ended), ("stopped", stopped))}
+        kept_name = f"kept-{language}-{os.getpid()}"
+        kept_box = kept("create", image=IMAGE, options={**small, "keep": True, "name": kept_name, "idleSeconds": 600})
+        info = watcher("list")
+        check(any(each["id"] == boxes["killed"] and each["idleSeconds"] == each["lifetimeSeconds"] for each in info), f"{language}: one in use never goes idle")
+        busy = killed("start", box=boxes["killed"], command="sleep 600")
+        child = killed("fork") if language == "python" else None
+        check(busy, f"{language}: busy as its program is killed")
+
+        os.kill(stopped.pid, signal.SIGSTOP)  # As in a debugger
+        os.kill(killed.pid, signal.SIGKILL)
+        kept.process.kill()
+        ended.process.stdin.write('{"op": "exit"}\n')
+        ended.process.stdin.flush()
+        check(ended.process.wait(timeout=5) == 0, f"{language}: a program ends though it holds a sandbox", ended.process.returncode)
+        start = time.monotonic()
+        for name in ("killed", "ended"):
+            check(until(GONE_SECONDS - (time.monotonic() - start), lambda: state(watcher, boxes[name]) not in ("creating", "ready")) is not None,
+                  f"{language}: gone within {GONE_SECONDS} s of its program ({name})", state(watcher, boxes[name]))
+        if child:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child, 0)
+                os.kill(child, signal.SIGKILL)
+        time.sleep(max(0, GONE_SECONDS + 2 - (time.monotonic() - start)))
+        check(state(watcher, boxes["stopped"]) == "ready", f"{language}: a stopped program keeps its sandbox")
+        os.kill(stopped.pid, signal.SIGCONT)
+        check(stopped("exec", box=boxes["stopped"], command="echo on")["stdout"] == "on\n", f"{language}: and goes on with it")
+        stopped("delete", box=boxes["stopped"])
+        check(state(watcher, kept_box) == "ready", f"{language}: keep outlives its program")
+        found = watcher("connect", name=kept_name)
+        check(found == kept_box and watcher("exec", box=found, command="echo here")["ok"], f"{language}: found again by its name")
+        watcher("delete", box=found)
+        check(state(watcher, kept_box) == "gone", f"{language}: and deleted")
+
+
+# Without one
+
+class Server:
+    """A made-up engine: its Unix socket, and an address that answers each request with what handle gives (status, answer)."""
+
+    def __init__(self, folder, handle, key="key"):
+        self.requests, self.key, self.handle, outer = [], key, handle, self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def body(self):
+                if self.headers.get("Transfer-Encoding") != "chunked":
+                    return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                parts = []
+                while size := int(self.rfile.readline() or b"0", 16):
+                    parts.append(self.rfile.read(size))
+                    self.rfile.readline()
+                self.rfile.readline()
+                return b"".join(parts)
+
+            def answer(self):
+                if self.headers.get("Authorization") != f"Bearer {outer.key}":
+                    self.body()
+                    return self.reply(401, {"message": "key"})
+                given = outer.handle(self, f"{self.command} {self.path.split('?')[0].removeprefix('/v1')}")
+                if given:
+                    self.reply(*given)
+
+            def reply(self, status, answer):
+                data = json.dumps(answer).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = do_DELETE = answer
+
+        class Engine(Handler):
+            def do_POST(self):
+                self.reply(*outer.asked())
+
+        class Quiet:
+            daemon_threads = True
+
+            def handle_error(self, *_):
+                pass
+
+        # Not http.server's own, which looks up this computer's name: on a Mac that can take 35 s, and ask for the local network.
+        self.web = type("Web", (Quiet, socketserver.ThreadingTCPServer), {"request_queue_size": 64})(("127.0.0.1", 0), Handler)
+        self.path = str(folder / "engine.sock")
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.path)
+        self.engine = type("Unix", (Quiet, socketserver.ThreadingMixIn, socketserver.UnixStreamServer), {"get_request": lambda self: (self.socket.accept()[0], ("", 0))})(
+            self.path, Engine)
+        for server in (self.web, self.engine):
+            threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+
+    def asked(self):
+        return 200, {"url": f"http://127.0.0.1:{self.web.server_address[1]}/v1", "key": self.key, "api": 1}
+
+    def stop(self):
+        for server in (self.web, self.engine):
+            server.shutdown()
+            server.server_close()
+
+
+READY = {"id": "box", "state": "ready", "image": "x"}
+
+
+def hold_open(request):
+    request.send_response(200)
+    request.end_headers()
+    time.sleep(30)
+
+
+def dropped_connections(language):
+    seen = []
+
+    def handle(request, call):
+        body = request.body()
+        if call == "POST /sandboxes":
+            return 201, READY
+        if call == "GET /sandboxes/box/hold":
+            return hold_open(request)
+        if call == "POST /sandboxes/box/exec":
+            seen.append(json.loads(body))
+            if len(seen) == 1:
+                request.close_connection = True  # Taken, and never answered
+                return None
+            return 201, {"jobId": "job", "state": "succeeded", "exitCode": 0, "stdout": "once\n", "stdoutOffset": 5}
+        if call == "PUT /sandboxes/box/archive":
+            return 409, {"message": "The disk is full."}
+        if call == "GET /sandboxes/box/archive":
+            request.send_response(200)
+            request.send_header("Transfer-Encoding", "chunked")
+            request.end_headers()
+            packed = io.BytesIO()
+            with tarfile.open(fileobj=packed, mode="w") as archive:
+                entry = tarfile.TarInfo("file")
+                entry.size = 5
+                archive.addfile(entry, io.BytesIO(b"whole"))
+            request.wfile.write(b"%x\r\n%b\r\n" % (len(packed.getvalue()), packed.getvalue()))
+            request.close_connection = True  # Whole to look at, without the last chunk
+            return None
+        return 200, {}
+
+    with scratch() as folder:
+        server = Server(folder, handle)
+        with Program(language, VMPAL_SANDBOX_SOCKET=server.path) as program:
+            box = program("create", image="x")
+            ended = program("exec", box=box, command="echo once")
+            check(ended["stdout"] == "once\n" and len(seen) == 2, f"{language}: a lost answer is asked for again", (ended, len(seen)))
+            check(seen[0] == seen[1] and seen[0]["idempotencyKey"], f"{language}: as the same command, so it never runs twice", seen)
+            make_tree(folder / "source")
+            failed = program.fails("upload", box=box, **{"from": str(folder / "source")})
+            check(failed and failed.status == 409 and str(failed) == "The disk is full.", f"{language}: why an upload was refused", failed)
+            failed = program.fails("download", box=box, **{"from": "x", "to": str(folder / "to")})
+            check(failed and failed.kind == "SandboxError" and "dropped" in str(failed) and not (folder / "to").exists(),
+                  f"{language}: a cut download leaves nothing", failed)
+        server.stop()
+
+
+def refused_early(language):
+    """An answer that comes before the upload was sent."""
+    def handle(request, call):
+        if call == "PUT /sandboxes/box/file":
+            request.reply(409, {"message": "It's a folder."})
+            request.body()
+            return None
+        request.body()
+        return hold_open(request) if call.endswith("/hold") else (201, READY)
+
+    with scratch() as folder:
+        server = Server(folder, handle)
+        with Program(language, VMPAL_SANDBOX_SOCKET=server.path) as program:
+            box = program("create", image="x")
+            failed = program.fails("write", box=box, path="x", data=base64.b64encode(os.urandom(20_000_000)).decode())
+            check(failed and str(failed) == "It's a folder.", f"{language}: an answer before the end of an upload", failed)
+        server.stop()
+
+
+def another_start(language):
+    """The engine's address and key are new each time it starts."""
+    def handle(request, call):
+        request.body()
+        return 200, [{"id": request.headers["Authorization"], "state": "ready"}]
+
+    with scratch() as folder:
+        first = Server(folder, handle, "one")
+        with Program(language, VMPAL_SANDBOX_SOCKET=first.path) as program:
+            check(program("list")[0]["id"] == "Bearer one", f"{language}: asks the engine for the address and key")
+            first.key = "two"
+            check(program("list")[0]["id"] == "Bearer two", f"{language}: and again for a new key")
+            first.stop()
+            failed = program.fails("list")
+            check(failed and failed.kind == "VMPalNotRunning" and "Containers" in str(failed), f"{language}: says when the engine is off", failed)
+            second = Server(folder, handle, "three")
+            check(program("list")[0]["id"] == "Bearer three", f"{language}: and finds it when it's back")
+            second.asked = lambda: (404, {"message": "page not found"})
+            second.key = "four"
+            failed = program.fails("list")
+            check(failed and failed.status == 404 and "update VMPal" in str(failed), f"{language}: a VMPal without the API", failed)
+        address = f"http://127.0.0.1:{second.web.server_address[1]}/v1"
+        with Program(language, VMPAL_SANDBOX_URL=address, VMPAL_SANDBOX_KEY="four", VMPAL_SANDBOX_SOCKET="/none") as program:
+            check(program("list")[0]["id"] == "Bearer four", f"{language}: an address and key of its own")
+        with Program(language, VMPAL_SANDBOX_URL=address) as program:
+            failed = program.fails("list")
+            check(failed and "VMPAL_SANDBOX_KEY" in str(failed), f"{language}: an address without its key", failed)
+        second.stop()
+
+
+def failed_making(language):
+    calls = []
+
+    def handle(request, call):
+        body = request.body()
+        calls.append(call)
+        if call == "POST /sandboxes":
+            calls.append(json.loads(body))
+            return 201, {**READY, "state": "creating"}
+        if call.endswith("/hold"):
+            return hold_open(request)
+        if call == "GET /sandboxes/box":
+            time.sleep(0.2)
+            return 200, {**READY, "state": "failed", "error": "No such image: x"} if "fail" in calls[1]["name"] else {**READY, "state": "creating"}
+        return 200, {}
+
+    for name, options, message in (("fail", {}, "No such image: x"), ("slow", {"timeout": 1}, "wasn't ready after 1 second")):
+        with scratch() as folder:
+            calls.clear()
+            server = Server(folder, handle)
+            with Program(language, VMPAL_SANDBOX_SOCKET=server.path) as program:
+                failed = program.fails("create", image="x", options={"name": name, "memoryMB": 512, "diskGB": 4, "idleSeconds": 60, **options})
+                check(failed and message in str(failed), f"{language}: why one couldn't be made ({name})", failed)
+                check("DELETE /sandboxes/box" in calls, f"{language}: and it's deleted", calls)
+                check(calls[1] == {"image": "x", "network": "off", "name": name, "memoryMB": 512, "diskGB": 4, "idleSeconds": 60, "hold": True},
+                      f"{language}: the options as the API names them", calls[1])
+            server.stop()
+
+
+def hostile_archives(language):
+    def entry(name, kind=tarfile.REGTYPE, link="", data=b"evil"):
+        made = tarfile.TarInfo(name)
+        made.type, made.linkname = kind, link
+        made.size = len(data) if kind == tarfile.REGTYPE else 0
+        return made, io.BytesIO(data)
+
+    link, hard, folder_ = tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.DIRTYPE
+    archives = {
+        "an absolute name": [entry("/{outside}/evil")],
+        "..": [entry("a/../../outside/evil")],
+        ".. alone": [entry("..", folder_)],
+        "a file through a link": [entry("way", link, "../outside"), entry("way/evil")],
+        "a folder through a link": [entry("way", link, "../outside"), entry("way/new/evil")],
+        "a file over a link": [entry("victim", link, "../outside/victim"), entry("victim")],
+        "a folder over a link": [entry("way", link, "../outside"), entry("way", folder_), entry("way/evil")],
+        "a hard link outside": [entry("victim", hard, "../outside/victim")],
+        "a hard link to a link": [entry("way", link, "../outside/victim"), entry("got", hard, "way")],
+        "a hard link through a link": [entry("way", link, "../outside"), entry("got", hard, "way/victim")],
+        "a file twice": [entry("same"), entry("same")],
+    }
+    with scratch() as folder, Program(language, VMPAL_SANDBOX_SOCKET="/none") as program:
+        outside = folder / "outside"
+        outside.mkdir()
+        (outside / "victim").write_text("untouched")
+        for number, (name, entries) in enumerate(archives.items()):
+            for form in (tarfile.GNU_FORMAT, tarfile.PAX_FORMAT, tarfile.USTAR_FORMAT):
+                path, to = folder / "hostile.tar", folder / f"to-{number}-{form}"
+                with tarfile.open(path, "w", format=form) as archive:
+                    for made, data in entries:
+                        made.name = made.name.replace("/{outside}", str(outside))
+                        data.seek(0)
+                        archive.addfile(made, data)
+                to.mkdir()
+                failed = program.fails("unpack", archive=str(path), to=str(to))
+                check(failed and failed.kind == "SandboxError", f"{language}: refused: {name}", failed)
+                check(tree(outside).keys() == {"victim"} and (outside / "victim").read_text() == "untouched", f"{language}: nothing outside: {name}", tree(outside))
+        whole = folder / "whole.tar"
+        with tarfile.open(whole, "w", format=tarfile.GNU_FORMAT) as archive:
+            archive.addfile(*entry("file", data=b"x" * 2000))
+        for size in (0, 100, 512, 1000, 2048):
+            (folder / "cut.tar").write_bytes(whole.read_bytes()[:size])
+            (folder / f"cut-{size}").mkdir()
+            failed = program.fails("unpack", archive=str(folder / "cut.tar"), to=str(folder / f"cut-{size}"))
+            check(failed and "damaged" in str(failed), f"{language}: an archive cut at {size} bytes", failed)
+        wrong = bytearray(whole.read_bytes())
+        wrong[0] ^= 1
+        (folder / "cut.tar").write_bytes(wrong)
+        (folder / "wrong").mkdir()
+        failed = program.fails("unpack", archive=str(folder / "cut.tar"), to=str(folder / "wrong"))
+        check(failed and "damaged" in str(failed), f"{language}: an archive with a wrong checksum", failed)
+
+
+def same_archives():
+    """What either library packs, both and this system's tar unpack to the same."""
+    with scratch() as folder, Program("python", VMPAL_SANDBOX_SOCKET="/none") as python, Program("typescript", VMPAL_SANDBOX_SOCKET="/none") as typescript:
+        source = make_tree(folder / "source")
+        expected = tree(source)
+        programs = {"python": python, "typescript": typescript}
+        for packer, program in programs.items():
+            archive = folder / f"{packer}.tar"
+            program("pack", name="", archive=str(archive), **{"from": str(source)})
+            for unpacker, other in programs.items():
+                to = folder / f"{packer}-{unpacker}"
+                to.mkdir()
+                other("unpack", archive=str(archive), to=str(to))
+                check(tree(to) == expected, f"{packer}'s archive, unpacked by {unpacker}", differences(expected, tree(to)))
+            to = folder / f"{packer}-tar"
+            to.mkdir()
+            subprocess.run(["tar", "-xpf", str(archive), "-C", str(to)], check=True, env={**os.environ, "LC_ALL": "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"})
+            check(tree(to) == expected, f"{packer}'s archive, unpacked by tar", differences(expected, tree(to)))
+        for form in (tarfile.PAX_FORMAT, tarfile.GNU_FORMAT):
+            archive = folder / "other.tar"
+            with tarfile.open(archive, "w", format=form) as made:
+                for item in sorted(source.iterdir()):
+                    made.add(item, arcname=item.name)
+            to = folder / f"other-{form}"
+            to.mkdir()
+            failed = typescript.fails("unpack", archive=str(archive), to=str(to))
+            check(failed is None and tree(to) == expected, f"an archive in format {form}, unpacked by typescript", failed or differences(expected, tree(to)))
+
+
+if __name__ == "__main__":
+    offline = "--offline" in sys.argv
+    if not offline:
+        from api import require_disposable_engine
+        require_disposable_engine()
+    languages = [name for name in sys.argv[1:] if name in COMMANDS] or list(COMMANDS)
+    each = [dropped_connections, refused_early, another_start, failed_making, hostile_archives] + ([] if offline else [commands, files, life])
+    groups = {f"{language}: {group.__name__.replace('_', ' ')}": (lambda group=group, language=language: group(language))
+              for language in languages for group in each}
+    if len(languages) == 2:
+        groups["same archives"] = same_archives
+    run(groups)
