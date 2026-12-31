@@ -58,23 +58,28 @@ def _endpoint(url: str, key: str, *, local: bool = False, variable: str = "VMPAL
     return url.rstrip("/"), key
 
 
+# Only the legacy VMPAL_SANDBOX_URL pair distinguishes the engine API by path.
+# The client address from Settings has no path. Fleet includes its routing prefix.
+_ENV_PAIRS = (
+    ("VMPAL_V1_API_URL", "VMPAL_API_KEY"),
+    ("VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY"),
+    ("DAYTONA_V2_API_URL", "DAYTONA_API_KEY"),
+)
+
+
 def _configured() -> Optional[tuple[str, str, bool]]:
     """Keep credentials paired. Never fall back to another host on a configuration error."""
-    url, key = os.getenv("VMPAL_SANDBOX_URL"), os.getenv("VMPAL_SANDBOX_KEY")
-    address, token = os.getenv("DAYTONA_V2_API_URL"), os.getenv("DAYTONA_API_KEY")
-    if url or key:
-        if address or token:
-            raise SandboxError("Choose either VMPAL_SANDBOX_URL or DAYTONA_V2_API_URL and its matching key.")
-        if not url or not key:
-            raise SandboxError("Set VMPAL_SANDBOX_URL and VMPAL_SANDBOX_KEY together.")
-        url, key = _endpoint(url, key)
-        return url, key, url.endswith("/v1/sandbox")
-    if address or token:
-        if not address or not token:
-            raise SandboxError("Set DAYTONA_V2_API_URL and DAYTONA_API_KEY together.")
-        address, token = _endpoint(address, token, variable="DAYTONA_V2_API_URL")
-        return address, token, True
-    return None
+    pairs = [(u, k) for u, k in _ENV_PAIRS if os.getenv(u) or os.getenv(k)]
+    if not pairs:
+        return None
+    if len(pairs) > 1:
+        raise SandboxError("Use only one URL and key pair. Found settings for " + ", ".join(u for u, _ in pairs) + ".")
+    url_name, key_name = pairs[0]
+    url, key = os.getenv(url_name), os.getenv(key_name)
+    if not url or not key or not key.strip():
+        raise SandboxError(f"Set {url_name} and {key_name} together.")
+    url, key = _endpoint(url, key, variable=url_name)
+    return url, key, url_name != "VMPAL_SANDBOX_URL" or url.endswith("/v1/sandbox")
 
 
 def fleet_mode() -> bool:
@@ -86,7 +91,7 @@ def fleet_mode() -> bool:
 def _ask_engine() -> tuple[str, str]:
     path = os.environ.get("VMPAL_SANDBOX_SOCKET") or str(Path.home() / ".vmpal" / "docker.sock")
     if not hasattr(socket, "AF_UNIX"):
-        raise VMPalNotRunning("For Windows hosts, use a Daytona SDK with a VMPal sandbox client key.")
+        raise VMPalNotRunning("On Windows, set VMPAL_V1_API_URL and VMPAL_API_KEY from VMPal Settings › Sandboxes › Add Client.")
     connection = _UnixConnection(path, 30)
     try:
         connection.request("POST", "/_vmpal/sandbox-api")

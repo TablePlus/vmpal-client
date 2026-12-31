@@ -2,25 +2,25 @@
 
 Run a command in a disposable Linux VM, copy out the results and delete the VM. The Python and TypeScript packages use the same code locally and through Fleet.
 
-| Where the sandbox runs | Client | Setup |
-| --- | --- | --- |
-| Local Mac or Linux computer | [Python](#python), [TypeScript](#typescript) or [Go](#go) | Start Containers in VMPal. The client finds the local engine automatically. |
-| Local Mac, Windows or Linux computer with a client key | [Python](#python), [TypeScript](#typescript) or [Daytona examples](Examples/Daytona/) | Open **Settings › Sandboxes** in VMPal and add a client. |
-| Computer managed by Fleet | [Python](#python), [TypeScript](#typescript), [workspace CLI](#run-a-git-working-tree) or [Daytona examples](Examples/Daytona/) | Enable a host in **Fleet › Sandboxes** and add a client there. |
-
 [Download VMPal](https://vmpal.com/download) and use a version that supports sandboxes. The native clients have no third-party runtime dependencies.
 
 ## Choose where to run
 
-On a Mac or Linux host, leave the sandbox URL and key unset to discover the local engine. For Fleet, [set the client URL and key](Examples/Daytona/#connect-to-vmpal) before starting Python or Node.js. The same examples below run on the selected host.
+Select a target before starting your program. The [workspace CLI](#run-a-git-working-tree) uses the same settings as Python.
 
-If you already have a private environment file with `DAYTONA_V2_API_URL` and `DAYTONA_API_KEY`, load it with your runner. For example, use `node --env-file=/path/to/.env example.mjs` (Node 20.6+) or `uv run --env-file /path/to/.env python example.py` in your Python environment. The libraries read the process environment and never search for files with credentials.
+| Target | Client | Setup |
+| --- | --- | --- |
+| Local discovery on macOS or Linux | [Python](#python), [TypeScript](#typescript) or [Go](#go) | Start Containers in VMPal. Leave the sandbox URL and key unset. |
+| Local client on Windows, macOS or Linux | Python or TypeScript | In **Settings › Sandboxes**, allow programs to create sandboxes and choose **Add Client**. Set `VMPAL_V1_API_URL` to the displayed URL (usually `http://127.0.0.1:3986`) and `VMPAL_API_KEY` to the key VMPal shows once. |
+| Fleet | Python or TypeScript | Have an administrator enable a computer in **Fleet › Sandboxes** and choose **Add Client**. Set `VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox` and `VMPAL_API_KEY` to the key from Fleet. Commands, files and output pass through the Fleet server. |
 
-Use only one URL and key pair per process. The [connection guide](docs/api.md#connect) explains the alternative variable names, cleanup and file transfers.
+For a client key, set both variables in the calling process. Mixed or incomplete pairs are rejected. Keep the key out of source code, shell history, logs and the sandbox. If you use a private environment file, load it with your runner. The SDKs read the process environment.
+
+See the [connection guide](docs/api.md#connect) for migration from 0.1.0 and the separate [Daytona SDK examples](Examples/Daytona/) for existing Daytona programs.
 
 ## Python
 
-Use Python 3.10 or newer in a virtual environment.
+Use Python 3.10 or newer. In Bash or Zsh, run these commands to create a virtual environment and install the SDK.
 
 ```sh
 python3 -m venv .venv
@@ -28,7 +28,16 @@ python3 -m venv .venv
 python3 -m pip install vmpal
 ```
 
+On Windows with PowerShell, activate the environment with `.\.venv\Scripts\Activate.ps1` after creating it. If your interpreter is named `python`, use it in place of `python3`.
+
+Run the [Python example](Examples/VMPal/example.py) with `python3 Examples/VMPal/example.py` from the repository root.
+
 ```python
+# On macOS or Linux, start Containers for local discovery without credentials.
+# For a local client, set VMPAL_V1_API_URL to the URL in Settings (usually http://127.0.0.1:3986).
+# For Fleet, use VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox
+# In your environment, set VMPAL_API_KEY to the matching key from Add Client.
+
 from vmpal import Sandbox
 
 with Sandbox.create("python:3.12-slim") as box:
@@ -44,9 +53,14 @@ Use Node.js 20 or newer. The package includes TypeScript declarations.
 npm install @tableplus/vmpal
 ```
 
-Save this example as `example.mjs` in your project and run `node example.mjs`.
+Run the [Node.js example](Examples/VMPal/example.mjs) with `node Examples/VMPal/example.mjs` from the repository root. You can also save the same code as `example.mts` and run `node example.mts` on Node.js 22.18 or later.
 
 ```js
+// On macOS or Linux, start Containers for local discovery without credentials.
+// For a local client, set VMPAL_V1_API_URL to the URL in Settings (usually http://127.0.0.1:3986).
+// For Fleet, use VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox
+// In your environment, set VMPAL_API_KEY to the matching key from Add Client.
+
 import { Sandbox } from "@tableplus/vmpal";
 
 const box = await Sandbox.create("node:24");
@@ -119,7 +133,7 @@ vmpal-workspace --image python:3.12-slim --output ../sandbox-result -- python -m
 The export includes uncommitted edits and nonignored untracked files. Check the preview for credentials and use `--exclude 'private/*'` for additional exclusions. Use a new output directory outside the project for each run. Review `results.json` and each job’s `run.log` and `changes.patch`. The tool checks the patch against your working tree and leaves it for you to apply.
 
 - Add `--internet` before `--` to enable internet access for image jobs.
-- To send a working tree through Fleet, add `--daytona`, [set the client URL and key](Examples/Daytona/#connect-to-vmpal) and choose an image with `tar`. The CLI requires this flag before sending files to a configured endpoint. Files, commands and output pass through the Fleet server.
+- To use a local client key or Fleet, [set the URL and key](#choose-where-to-run), add `--client` before `--` and choose an image with `tar`. The CLI requires explicit permission before it sends your files to a configured endpoint. The older `--daytona` flag is still accepted.
 - On Mac, `--vm "CI Mac"` runs the job in a clone of a shut-down VM using the VMPal CLI. VM clones use shared networking.
 
 ## Development

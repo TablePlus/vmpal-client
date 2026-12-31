@@ -4,22 +4,36 @@ The Python, TypeScript and Go libraries use the native API below for local engin
 
 ## Connect
 
-For Python or TypeScript, choose one configuration before starting the program and keep it unchanged until all sandboxes are closed.
+With VMPal SDK 0.2.0 or later, [Python](../Examples/VMPal/example.py) and [TypeScript](../Examples/VMPal/example.mjs) programs use the same code for local and Fleet sandboxes. Pick one configuration before starting the program and keep it unchanged until all sandboxes are closed.
 
 | Target | Environment |
 | --- | --- |
-| Local engine | Leave both URL and key pairs unset. |
-| Fleet | Set `DAYTONA_V2_API_URL=https://vmpal.com/v1/sandbox` and `DAYTONA_API_KEY` from **Fleet › Sandboxes**. You can also use `VMPAL_SANDBOX_URL` ending in `/v1/sandbox` with `VMPAL_SANDBOX_KEY`. |
-| Local client key | Set `DAYTONA_V2_API_URL` to the address shown in **Settings › Sandboxes** (usually `http://127.0.0.1:3986`) and `DAYTONA_API_KEY` to its matching key. |
-| Native API | Set `VMPAL_SANDBOX_URL` ending in `/v1` and `VMPAL_SANDBOX_KEY` from `vmpal sandbox api`. |
+| Local discovery on macOS or Linux | Start Containers in VMPal. Leave sandbox URLs and keys unset. |
+| Local client on Windows, macOS or Linux | Open **Settings › Sandboxes › Add Client**. Set `VMPAL_V1_API_URL` to the URL shown there (usually `http://127.0.0.1:3986`) and `VMPAL_API_KEY` to the key from VMPal. |
+| Fleet | Enable a computer in **Fleet › Sandboxes** and choose **Add Client**. Set `VMPAL_V1_API_URL=https://vmpal.com/v1/sandbox` and `VMPAL_API_KEY` to the Fleet client key. |
 
-The clients reject incomplete or mixed pairs. A failed connection never falls back to the local engine. Use Python's `with` block or a TypeScript `finally` block to delete each sandbox. Client-key sessions have no native hold connection. If the caller crashes, the sandbox stays until its idle or lifetime limit. Copying directories through a client-key endpoint requires `tar` in the sandbox image. The toolbox manages its own log limit, so omit `output_limit` or `outputLimit`.
+Set the URL and key in the calling process. VMPal shows the key once. Keep it out of logs, shell history, source code and the sandbox. The SDKs reject mixed or incomplete pairs. A connection failure never falls back to local discovery.
+
+Use Python’s `with` block or a TypeScript `finally` block to delete each sandbox. Client-key sessions have no native hold connection. If the caller crashes, the sandbox stays until its idle or lifetime limit. Copying directories through a client-key endpoint requires `tar` in the sandbox image. The toolbox manages its own log limit, so omit `output_limit` or `outputLimit`.
+
+For `vmpal-workspace`, pass `--client` to send files to a configured local or Fleet client. Review the [working tree export](../README.md#run-a-git-working-tree) before sending any files.
+
+### Migrating from 0.1.0
+
+Replace both variables in your Python or TypeScript program’s environment and keep their values. Remove the old names before launching the program. The 0.1.0 pairs still work on their own.
+
+| Previous client configuration | Current configuration |
+| --- | --- |
+| `DAYTONA_V2_API_URL` and `DAYTONA_API_KEY` for a local or Fleet client | `VMPAL_V1_API_URL` and `VMPAL_API_KEY` |
+| `VMPAL_SANDBOX_URL` ending in `/v1/sandbox` and `VMPAL_SANDBOX_KEY` for Fleet | `VMPAL_V1_API_URL` and `VMPAL_API_KEY` |
+
+Keep the original variables for a temporary native `/v1` endpoint from `vmpal sandbox api`. The [native Go SDK](#go-sdk) and [official Daytona SDK examples](../Examples/Daytona/) also keep their existing configuration.
 
 ## Native API
 
 With Containers running, the local client sends `POST /_vmpal/sandbox-api` to the Unix socket in `VMPAL_SANDBOX_SOCKET`, which defaults to `~/.vmpal/docker.sock`. The response contains a loopback `url` ending in `/v1`, a temporary `key` and `api` set to 1. The port and key change when the engine restarts. Clients using automatic discovery can refresh the connection after a refusal or a 401.
 
-To specify a native endpoint, set both `VMPAL_SANDBOX_URL` and `VMPAL_SANDBOX_KEY`. The command `vmpal sandbox api` displays the local values. Keep the key out of logs, source control and the sandbox itself.
+To specify a temporary native endpoint, set `VMPAL_SANDBOX_URL` to the URL ending in `/v1` and `VMPAL_SANDBOX_KEY` to its matching key. The command `vmpal sandbox api` displays the local values. Keep the key out of logs, source control and the sandbox itself.
 
 Send `Authorization: Bearer <key>` with each request. Error responses contain a JSON `message`. Paths are absolute or relative to `/workspace` and cannot include `..` components or line breaks. The `wait` parameter is the maximum time in seconds to wait for a state change.
 
@@ -54,7 +68,7 @@ The command body takes an argument array in `command` and accepts `cwd`, `env`, 
 
 ## Go SDK
 
-[Install the native Go module](../README.md#go). A zero-value `vmpal.Client` uses the environment or the local socket above. For an explicit endpoint, set the client’s `URL` and `Key` together. Leave them empty to use `Socket`. A client can be shared between goroutines.
+[Install the native Go module](../README.md#go). A zero-value `vmpal.Client` uses `VMPAL_SANDBOX_URL` and `VMPAL_SANDBOX_KEY` or the local socket above. For an explicit endpoint, set the client’s `URL` and `Key` together. Leave them empty to use `Socket`. A client can be shared between goroutines.
 
 - `client.Create(ctx, image, opts)` waits for a ready sandbox. The default timeout is ten minutes. Call `box.Delete(ctx)` when done. If your task has a deadline, use a separate cleanup context so you can still delete the sandbox after the deadline.
 - To reconnect later, create with `&vmpal.CreateOptions{Name: "build", Keep: true}` and use `client.Connect(ctx, "build")`. Time limits still apply. Use `client.List(ctx)` to find IDs and `box.Info(ctx)` to check state and command history.

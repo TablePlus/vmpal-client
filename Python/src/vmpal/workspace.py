@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import BinaryIO, Sequence
 
 from . import Sandbox
-from ._client import fleet_mode
+from ._client import _configured
 
 
 @dataclass(frozen=True)
@@ -166,11 +166,12 @@ def _vm_args(job: Job, source: Path, returned: Path, seconds: int) -> list[str]:
 
 def _image(job: Job, source: Path, returned: Path, log: BinaryIO, args: argparse.Namespace) -> int:
     assert job.image
-    if args.daytona:
-        if not fleet_mode():
-            raise ValueError("Specify the VMPal client URL and key before using --daytona.")
-    elif os.getenv("VMPAL_SANDBOX_URL") or os.getenv("DAYTONA_V2_API_URL"):
-        raise ValueError("Unset sandbox URLs for local workspaces. Use --daytona for remote runs.")
+    configured = _configured()
+    if args.client:
+        if not configured or not configured[2]:
+            raise ValueError("Specify the VMPal client URL and key before using --client.")
+    elif configured:
+        raise ValueError("Unset sandbox URLs for local workspaces. Use --client to send files to a configured endpoint.")
     with Sandbox.create(job.image, network="internet" if args.internet else "off") as box:
         box.files.upload(source, "/workspace/project")
         result = box.exec(job.command, cwd="/workspace/project", timeout=args.timeout)
@@ -217,7 +218,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--output", type=Path, help="New directory outside the project for patches, logs and report")
     ap.add_argument("--dry-run", action="store_true", help="List files and targets without running or sending anything")
     ap.add_argument("--exclude", action="append", default=[], metavar="PATTERN", help="Exclude extra paths, repeatable")
-    ap.add_argument("--daytona", action="store_true", help="Send image jobs to the configured VMPal client endpoint (local or Fleet)")
+    ap.add_argument("--client", "--daytona", action="store_true",
+                    help="Send image jobs to the configured VMPal client endpoint (local or Fleet)")
     ap.add_argument("--internet", action="store_true", help="Enable internet for Linux images. VM clones use shared networking.")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     options = ap.parse_args(argv)

@@ -45,7 +45,8 @@ class Program:
         given = os.environ.copy()
         if environment:  # Its own server's, not the real engine's
             for name in tuple(given):
-                if name.startswith("DAYTONA_") or name in ("VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY", "VMPAL_SANDBOX_SOCKET"):
+                if name.startswith("DAYTONA_") or name in ("VMPAL_V1_API_URL", "VMPAL_API_KEY", "VMPAL_SANDBOX_URL",
+                                                          "VMPAL_SANDBOX_KEY", "VMPAL_SANDBOX_SOCKET"):
                     del given[name]
             given.update(environment)
         self.process = subprocess.Popen(COMMANDS[language], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=given)
@@ -505,10 +506,11 @@ def invalid_endpoints(language):
             server.stop()
 
 
-def fleet_sandbox(language):
-    """The same SDK operations through Fleet's sandbox and toolbox routes."""
+def client_sandbox(language, local=False):
+    """Exercise both Settings' root URL and Fleet's prefixed sandbox and toolbox routes."""
+    prefix = "" if local else "/v1/sandbox"
     running = {"id": "box", "status": "running", "image": {"name": IMAGE}}
-    processes = "/sandbox/toolbox/box/processes"
+    processes = "/toolbox/box/processes"
     terminal = {"id": "job", "state": "terminal", "reason": "exited", "exitCode": 0}
     data = b"\x00\xff\nbinary"
     created = []
@@ -516,16 +518,18 @@ def fleet_sandbox(language):
     def handle(request, call):
         query = parse_qs(urlsplit(request.path).query)
         body = request.body()
-        if call == "POST /sandbox/sandboxes":
+        if not local:
+            call = call.replace(" /sandbox/", " /", 1)
+        if call == "POST /sandboxes":
             created.append(json.loads(body))
             return 202, {"id": "box" if created[-1]["image"] == IMAGE else "bad", "status": "booting"}
-        if call == "GET /sandbox/sandboxes":
+        if call == "GET /sandboxes":
             return 200, {"sandboxes": [running], "next_cursor": None}
-        if call == "GET /sandbox/sandboxes/box":
+        if call == "GET /sandboxes/box":
             return 200, running
-        if call == "GET /sandbox/sandboxes/bad" and query.get("wait") == ["running"] and "timeout_ms" in query:
+        if call == "GET /sandboxes/bad" and query.get("wait") == ["running"] and "timeout_ms" in query:
             return 200, {"id": "bad", "status": "failed", "error": "No such image"}
-        if call in ("DELETE /sandbox/sandboxes/box", "DELETE /sandbox/sandboxes/bad"):
+        if call in ("DELETE /sandboxes/box", "DELETE /sandboxes/bad"):
             return 202, {"status": "deleting"}
         if (call == f"POST {processes}" and query.get("logs") == ["text"] and "waitMs" in query
                 and json.loads(body).get("argv") == ["sh", "-c", "echo hi"]):
@@ -537,28 +541,33 @@ def fleet_sandbox(language):
         if call == f"GET {processes}/job":
             return 200, terminal
         if query.get("path") == ["/workspace/a + b"]:
-            if (call == "POST /sandbox/toolbox/box/files/upload" and request.headers.get_content_type() == "multipart/form-data"
+            if (call == "POST /toolbox/box/files/upload" and request.headers.get_content_type() == "multipart/form-data"
                     and b'name="file"' in body and data in body):
                 return 200, b""
-            if call == "GET /sandbox/toolbox/box/files/download" and "POST /v1/sandbox/toolbox/box/files/upload" in server.requests:
+            if call == "GET /toolbox/box/files/download" and f"POST {prefix}/toolbox/box/files/upload" in server.requests:
                 return 200, data
         return 400, {"message": f"Unexpected request: {call}"}
 
     with scratch() as folder:
         server = Server(folder, handle)
         try:
-            url = server.asked()[1]["url"] + "/sandbox"
+            url = server.asked()[1]["url"].removesuffix("/v1") + prefix
+            client = {"VMPAL_V1_API_URL": url + "/", "VMPAL_API_KEY": server.key}
             daytona = {"DAYTONA_V2_API_URL": url, "DAYTONA_API_KEY": server.key}
             vmpal = {"VMPAL_SANDBOX_URL": url + "/", "VMPAL_SANDBOX_KEY": server.key}
-            for invalid in ({"DAYTONA_V2_API_URL": url}, {"DAYTONA_API_KEY": server.key},
+            for invalid in ({"VMPAL_V1_API_URL": url}, {"VMPAL_API_KEY": server.key}, {**client, "VMPAL_API_KEY": " "},
+                            {**client, **daytona}, {**client, **vmpal}, {"VMPAL_V1_API_URL": url, "DAYTONA_API_KEY": server.key},
+                            {**client, "VMPAL_V1_API_URL": url + "?private"}, {"DAYTONA_V2_API_URL": url}, {"DAYTONA_API_KEY": server.key},
                             {"DAYTONA_V2_API_URL": url, "VMPAL_SANDBOX_KEY": server.key}, {**daytona, **vmpal},
                             {**daytona, "DAYTONA_V2_API_URL": url + "?private"}):
                 with Program(language, VMPAL_SANDBOX_SOCKET=server.path, **invalid) as program:
                     failed = program.fails("list")
-                    check(failed and failed.kind == "SandboxError" and "DAYTONA" in str(failed) and not server.requests,
+                    check(failed and failed.kind == "SandboxError" and next(iter(invalid)).split("_")[0] in str(failed)
+                          and "private" not in str(failed) and not server.requests,
                           f"{language}: rejects {list(invalid)} before connecting", failed)
-            for pair in (daytona, vmpal):
-                label = f"{language} with {next(iter(pair))}"
+            pairs = (client, daytona) if local else (client, daytona, vmpal)
+            for pair in pairs:
+                label = f"{language} {prefix or 'local'} with {next(iter(pair))}"
                 server.requests.clear()
                 with Program(language, VMPAL_SANDBOX_SOCKET=server.path, **pair) as program:
                     box = program("create", image=IMAGE)
@@ -574,11 +583,11 @@ def fleet_sandbox(language):
                     check(program("read", box=box, path="a + b") == encoded, f"{label}: binary file transfers")
                     program("delete", box=box)
                     failed = program.fails("create", image="missing")
-                    check(failed and "No such image" in str(failed) and "DELETE /v1/sandbox/sandboxes/bad" in server.requests,
+                    check(failed and "No such image" in str(failed) and f"DELETE {prefix}/sandboxes/bad" in server.requests,
                           f"{label}: deletes a sandbox that failed to boot", failed)
-                    check("DELETE /v1/sandbox/sandboxes/box" in server.requests
-                          and all(" /v1/sandbox/" in path and not path.endswith("/hold") for path in server.requests),
-                          f"{label}: only Fleet routes, no local hold", server.requests)
+                    check(f"DELETE {prefix}/sandboxes/box" in server.requests
+                          and all(f" {prefix}/" in path and not path.endswith("/hold") for path in server.requests),
+                          f"{label}: only client routes, no local hold", server.requests)
         finally:
             server.stop()
 
@@ -706,7 +715,8 @@ if __name__ == "__main__":
               for language in languages for group in each}
     for language in languages:
         if language in ("python", "typescript"):
-            groups[f"{language}: Fleet sandbox"] = lambda language=language: fleet_sandbox(language)
+            groups[f"{language}: Fleet sandbox"] = lambda language=language: client_sandbox(language)
+            groups[f"{language}: local client"] = lambda language=language: client_sandbox(language, local=True)
     groups["same archives"] = lambda: same_archives(languages)
     with scratch() as build:
         if "go" in languages:

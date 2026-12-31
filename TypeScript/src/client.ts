@@ -124,20 +124,26 @@ function endpoint(url: string, key: string, local = false, variable = "VMPAL_SAN
   return { url: url.replace(/\/+$/, ""), key };
 }
 
+// Only the legacy VMPAL_SANDBOX_URL pair distinguishes the engine API by path.
+// The client address from Settings has no path. Fleet includes its routing prefix.
+const envPairs = [
+  ["VMPAL_V1_API_URL", "VMPAL_API_KEY"],
+  ["VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY"],
+  ["DAYTONA_V2_API_URL", "DAYTONA_API_KEY"],
+] as const;
+
 /** Keep credentials paired. Never fall back to another host on a configuration error. */
 function configured(): (Address & { fleet: boolean }) | undefined {
-  const { VMPAL_SANDBOX_URL: url, VMPAL_SANDBOX_KEY: key, DAYTONA_V2_API_URL: address, DAYTONA_API_KEY: token } = process.env;
-  if (url || key) {
-    if (address || token) throw new SandboxError("Choose either VMPAL_SANDBOX_URL or DAYTONA_V2_API_URL and its matching key.");
-    if (!url || !key) throw new SandboxError("Set VMPAL_SANDBOX_URL and VMPAL_SANDBOX_KEY together.");
-    const checked = endpoint(url, key);
-    return { ...checked, fleet: checked.url.endsWith("/v1/sandbox") };
+  const pairs = envPairs.filter(([u, k]) => process.env[u] || process.env[k]);
+  if (!pairs.length) return undefined;
+  if (pairs.length > 1) {
+    throw new SandboxError("Use only one URL and key pair. Found settings for " + pairs.map(([u]) => u).join(", ") + ".");
   }
-  if (address || token) {
-    if (!address || !token) throw new SandboxError("Set DAYTONA_V2_API_URL and DAYTONA_API_KEY together.");
-    return { ...endpoint(address, token, false, "DAYTONA_V2_API_URL"), fleet: true };
-  }
-  return undefined;
+  const [urlName, keyName] = pairs[0]!;
+  const url = process.env[urlName], key = process.env[keyName];
+  if (!url || !key?.trim()) throw new SandboxError(`Set ${urlName} and ${keyName} together.`);
+  const checked = endpoint(url, key, false, urlName);
+  return { ...checked, fleet: urlName !== "VMPAL_SANDBOX_URL" || checked.url.endsWith("/v1/sandbox") };
 }
 
 /** Fleet and local client keys use the same Daytona-compatible API. */
@@ -146,7 +152,7 @@ export function fleetMode(): boolean {
 }
 
 async function askEngine(): Promise<Address> {
-  if (process.platform === "win32") throw new VMPalNotRunning("For Windows hosts, use a Daytona SDK with a VMPal sandbox client key.");
+  if (process.platform === "win32") throw new VMPalNotRunning("On Windows, set VMPAL_V1_API_URL and VMPAL_API_KEY from VMPal Settings › Sandboxes › Add Client.");
   const socketPath = process.env.VMPAL_SANDBOX_SOCKET || path.join(os.homedir(), ".vmpal", "docker.sock");
   let response: http.IncomingMessage;
   let body: Buffer;

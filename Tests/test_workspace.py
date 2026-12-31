@@ -11,10 +11,14 @@ import unittest
 from unittest import mock
 
 from vmpal import workspace as ws
+from vmpal._client import _ENV_PAIRS
 
 
 class WorkspaceTests(unittest.TestCase):
     def setUp(self):
+        env = mock.patch.dict(os.environ, {name: "" for pair in _ENV_PAIRS for name in pair})
+        env.start()
+        self.addCleanup(env.stop)
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.temp = Path(work.name).resolve()
@@ -34,26 +38,37 @@ class WorkspaceTests(unittest.TestCase):
         (self.project / ".gitignore").write_text("ignored\n")
         (self.project / "ignored").write_text("ignored")
 
-    def run_job(self, args):
+    def run_job(self, args, output=None):
         with contextlib.redirect_stdout(io.StringIO()) as captured:
-            result = ws.main(self.args + args)
+            options = self.args if output is None else ["--project", str(self.project), "--output", str(output)]
+            result = ws.main(options + args)
         return result, json.loads(captured.getvalue())
 
     def test_remote_workspace_needs_explicit_opt_in(self):
-        with mock.patch.dict(os.environ, {"DAYTONA_V2_API_URL": "https://example.invalid/v1/sandbox",
-                                          "DAYTONA_API_KEY": "test"}), mock.patch.object(ws.Sandbox, "create") as create:
-            status, report = self.run_job(self.target)
-            create.assert_not_called()
-            self.assertNotEqual(status, 0)
-            self.assertIn("--daytona", report["results"][0]["error"])
+        for url, key in _ENV_PAIRS:
+            with self.subTest(url=url), mock.patch.dict(os.environ, {url: "https://example.invalid/v1/sandbox", key: "test"}), \
+                    mock.patch.object(ws.Sandbox, "create") as create:
+                status, report = self.run_job(self.target, self.temp / url)
+                create.assert_not_called()
+                self.assertNotEqual(status, 0)
+                self.assertIn("--client", report["results"][0]["error"])
 
     def test_explicit_remote_never_falls_back_to_local(self):
-        empty = {name: "" for name in ("DAYTONA_V2_API_URL", "DAYTONA_API_KEY", "VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY")}
-        with mock.patch.dict(os.environ, empty), mock.patch.object(ws.Sandbox, "create") as create:
-            status, report = self.run_job(["--daytona", *self.target])
-            create.assert_not_called()
-            self.assertNotEqual(status, 0)
-            self.assertIn("URL and key", report["results"][0]["error"])
+        for flag in ("--client", "--daytona"):
+            with self.subTest(flag=flag), mock.patch.object(ws.Sandbox, "create") as create:
+                status, report = self.run_job([flag, *self.target], self.temp / flag)
+                create.assert_not_called()
+                self.assertNotEqual(status, 0)
+                self.assertIn("URL and key", report["results"][0]["error"])
+
+    def test_client_and_legacy_flag_accept_a_configured_client(self):
+        for flag in ("--client", "--daytona"):
+            with self.subTest(flag=flag), mock.patch.dict(os.environ, VMPAL_V1_API_URL="http://127.0.0.1:3986",
+                                                          VMPAL_API_KEY="test"), mock.patch.object(ws.Sandbox, "create") as create:
+                create.side_effect = ValueError("Reached the configured client")
+                _, report = self.run_job([flag, *self.target], self.temp / flag)
+                create.assert_called_once()
+                self.assertIn("Reached the configured client", report["results"][0]["error"])
 
     def test_preview(self):
         for name in [".env.dev", "user.key", "id_rsa", ".npmrc", "skip.txt"]:
