@@ -30,6 +30,14 @@ with Sandbox.create("python:3.12-slim") as box:
     print(result.stdout.strip())
 ```
 
+## Compatible with Daytona
+
+Keep your Daytona SDK code. To run sandboxes on your own hardware, just change the API endpoint and key.
+
+Set `DAYTONA_V2_API_URL` to your local address (usually `http://127.0.0.1:39868`) or `https://vmpal.com/v1/sandbox` for Fleet. Set `DAYTONA_API_KEY` to the matching key from **Add Client** in VMPal or Fleet.
+
+[See Daytona examples for Python, TypeScript and Go](Examples/Daytona/)
+
 ## More examples
 
 - <a name="run-a-git-working-tree"></a>[Test your working tree](docs/examples.md#run-a-git-working-tree) or [run tests across operating systems](docs/api.md#run-a-test-on-several-operating-systems).
@@ -37,4 +45,4 @@ with Sandbox.create("python:3.12-slim") as box:
 - [Give an agent temporary access with MCP](docs/mcp.md) and [watch it work in Live View](docs/mcp.md#open-live-view).
 - <a name="prepare-sandboxes-in-advance"></a>[Keep sandboxes ready for incoming jobs](docs/examples.md#prepare-sandboxes-in-advance).
 
-[All examples](docs/examples.md) · [API reference](docs/api.md) · [Daytona compatibility](Examples/Daytona/) · [Development](docs/examples.md#development)
+[All examples](docs/examples.md) · [API reference](docs/api.md) · [Development](docs/examples.md#development)
