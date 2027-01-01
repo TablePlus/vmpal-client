@@ -17,7 +17,7 @@ Use the client key that owns the sandbox. Local socket discovery and [Fleet host
 
 ## Get a Linux sandbox endpoint
 
-The examples give a file editing agent ten minutes of access. Replace `sandbox-id` with the ID of a running Linux sandbox, or use the `box` returned by [creating one](../README.md#choose-where-to-run).
+The examples give a file editing agent ten minutes of access. Replace `sandbox-id` with the ID of a running Linux sandbox, or use the `box` returned by [creating one](examples.md#choose-where-to-run).
 
 ### Python
 

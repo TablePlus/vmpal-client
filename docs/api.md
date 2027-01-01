@@ -8,7 +8,7 @@ For deferred startup, search, live process logs, process and terminal recovery, 
 
 ## Connect
 
-Use the same [Python](../Examples/VMPal/example.py), [JavaScript](../Examples/VMPal/example.mjs) or [Go](../README.md#go) code locally or through Fleet. The `Sandbox` shortcuts in Python and JavaScript and the zero-value Go client read the environment on each top-level call. Each returned sandbox keeps its original credentials or discovery socket. Use [explicit clients](#use-local-and-fleet-together) to work with multiple endpoints concurrently.
+Use the same [Python](../Examples/VMPal/example.py), [JavaScript](../Examples/VMPal/example.mjs) or [Go](examples.md#go) code locally or through Fleet. The `Sandbox` shortcuts in Python and JavaScript and the zero-value Go client read the environment on each top-level call. Each returned sandbox keeps its original credentials or discovery socket. Use [explicit clients](#use-local-and-fleet-together) to work with multiple endpoints concurrently.
 
 | Target | Environment |
 | --- | --- |
@@ -20,7 +20,7 @@ Set the URL and key in the calling process. VMPal shows the key once. Keep it ou
 
 Use a Python context manager, a JavaScript `finally` block or a Go `defer` to delete each sandbox. Client-key sessions have no native hold connection. If the caller crashes, the sandbox stays until its idle or lifetime limit. When uploading one file, use `/workspace` as the destination to keep its original name, or specify a full file path to rename it. Uploading a directory copies its contents. Copying directories through a client-key endpoint requires `tar` in the sandbox image. The toolbox manages its own log limit, so omit `output_limit` or `outputLimit`.
 
-For `vmpal-workspace`, pass `--client` to send image jobs to the configured VMPal endpoint. Omit the flag and unset both VMPal variables to run locally with discovery. Review the [working tree export](../README.md#run-a-git-working-tree) before sending files.
+For `vmpal-workspace`, pass `--client` to send image jobs to the configured VMPal endpoint. Omit the flag and unset both VMPal variables to run locally with discovery. Review the [working tree export](examples.md#run-a-git-working-tree) before sending files.
 
 ### Use local and Fleet together
 
@@ -101,7 +101,7 @@ with Sandbox.create_from_vm("Dev Mac", allow_domains=["api.github.com"],
     print(result.stdout)  # 200 for a valid token
 ```
 
-The same [options](../README.md#limit-network-access) work with image sandboxes. Commands receive `HTTP_PROXY` and `HTTPS_PROXY` for clients that support them. Use `SANDBOX_HTTPS_GATEWAY` for authenticated requests as shown above. A VM clone’s desktop applications do not automatically inherit a command’s proxy settings.
+The same [options](examples.md#limit-network-access) work with image sandboxes. Commands receive `HTTP_PROXY` and `HTTPS_PROXY` for clients that support them. Use `SANDBOX_HTTPS_GATEWAY` for authenticated requests as shown above. A VM clone’s desktop applications do not automatically inherit a command’s proxy settings.
 
 The SDK requires a local or Fleet client key and a nonempty domain list to request credentials. Pass only variable names in `secrets`. To allow selected domains without credentials, omit `secrets`. For Linux images, choose either a domain list or `network="internet"`. Clones support the domain list only.
 
@@ -297,7 +297,7 @@ For JSON, save the signing key when you create the webhook. Check `X-VMPal-Signa
 
 ## VM clones
 
-[Prepare the source VM](../README.md#clone-an-existing-vm) on a host with the updated sandbox engine. An approved macOS, Windows or Linux VM supplies the entire guest disk. Use a clean source free of credentials. VM clones run offline. Only Mac hosts can enable [specific domains](#shared-service-credentials) for a clone with a client key. Shared folders, clipboard sharing and port forwarding stay disabled.
+[Prepare the source VM](examples.md#clone-an-existing-vm) on a host with the updated sandbox engine. An approved macOS, Windows or Linux VM supplies the entire guest disk. Use a clean source free of credentials. VM clones run offline. Only Mac hosts can enable [specific domains](#shared-service-credentials) for a clone with a client key. Shared folders, clipboard sharing and port forwarding stay disabled.
 
 Use `Sandbox.create_from_vm` in [Python](../Examples/VMPal/clone.py), `Sandbox.createFromVM` in [JavaScript](../Examples/VMPal/clone.mjs) or `client.CreateFromVM` in [Go](../Examples/VMPal/clone.go). These methods wait for startup, with a default timeout of ten minutes.
 
@@ -605,7 +605,7 @@ A screenshot returns `image/png` by default or `image/jpeg` for JPEG. The tree r
 
 ## Warm pools
 
-[Create a pool](../README.md#prepare-sandboxes-in-advance) with a factory that returns a fresh, ready image sandbox or VM clone. The SDK checks the state before handing it to a caller and attempts one replacement if a prepared instance expired. Use one pool per trust boundary and configuration. The number of ready instances is a reserve, not a limit on the total number of jobs.
+[Create a pool](examples.md#prepare-sandboxes-in-advance) with a factory that returns a fresh, ready image sandbox or VM clone. The SDK checks the state before handing it to a caller and attempts one replacement if a prepared instance expired. Use one pool per trust boundary and configuration. The number of ready instances is a reserve, not a limit on the total number of jobs.
 
 | Operation | Python | TypeScript | Go |
 | --- | --- | --- | --- |
@@ -702,7 +702,7 @@ These calls use a Linux image sandbox with a Settings or Fleet client key. Insta
 
 A successful commit returns a `GitCommitResult` with `hash` (`Hash` in Go). History returns a list of `GitCommit` records from the current HEAD, newest first, with hash, author, email, timestamp and message. The message is the Git subject line. After an interrupted commit, inspect history and status before retrying.
 
-[Install the SDK from this checkout](../README.md#development) and [set the URL and matching key](#connect). Run one of these examples from the repository root. Each creates a file, stages it, commits it and checks the hash in history before deleting the sandbox.
+[Install the SDK from this checkout](examples.md#development) and [set the URL and matching key](#connect). Run one of these examples from the repository root. Each creates a file, stages it, commits it and checks the hash in history before deleting the sandbox.
 
 | Example | Command |
 | --- | --- |
@@ -815,7 +815,7 @@ Metrics include a timestamp, CPU count and utilization from 0 to 1, plus used an
 
 ## Go SDK
 
-[Install the native Go module](../README.md#go). A zero-value `vmpal.Client` reads `VMPAL_V1_API_URL` and `VMPAL_API_KEY` or discovers the local engine when unset. To configure a client explicitly, set `URL` and `Key` together. An explicit URL ending in `/v1` selects the native API. Set `Socket` alone to force local discovery. A client can be shared between goroutines.
+[Install the native Go module](examples.md#go). A zero-value `vmpal.Client` reads `VMPAL_V1_API_URL` and `VMPAL_API_KEY` or discovers the local engine when unset. To configure a client explicitly, set `URL` and `Key` together. An explicit URL ending in `/v1` selects the native API. Set `Socket` alone to force local discovery. A client can be shared between goroutines.
 
 - `client.CreateFromVM(ctx, "Dev Mac", nil)` creates a VM clone. Use `client.Connect(ctx, box.ID)` to reconnect to a clone. See [VM clones](#vm-clones) for restrictions.
 - `client.Create(ctx, image, opts)` waits for a ready sandbox by default. Pass `NoWait: true` and call `box.Wait(ctx, nil)` to get the ID first. The default timeout is ten minutes. Call `box.Delete(ctx)` when done. If your task has a deadline, use a separate cleanup context so you can still delete the sandbox after the deadline.

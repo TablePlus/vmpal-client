@@ -72,7 +72,7 @@ These summaries omit raw event details, targets, scripts and arguments. They req
 
 ## Try a script
 
-Install the SDK for your language or [use the local checkout](../README.md#development). The first command lists computers with their UUIDs, names, models, groups and online states. The second checks the specified name against `VMPAL_FLEET_UUID` and runs a read-only script. Replace `Build Mac` with your computer's name.
+Install the SDK for your language or [use the local checkout](examples.md#development). The first command lists computers with their UUIDs, names, models, groups and online states. The second checks the specified name against `VMPAL_FLEET_UUID` and runs a read-only script. Replace `Build Mac` with your computer's name.
 
 | SDK | List computers | Run the script |
 | --- | --- | --- |
