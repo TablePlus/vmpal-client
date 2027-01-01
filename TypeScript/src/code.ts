@@ -1,6 +1,6 @@
 import { SandboxError, type Client } from "./client.ts";
 import { absolute, toolbox, validID } from "./fleet.ts";
-import { nextToolboxLogs, processTimeout } from "./pty.ts";
+import { nextToolboxLogs, processTimeout } from "./process-io.ts";
 
 export type CodeLanguage = "python" | "javascript" | "typescript";
 
@@ -22,6 +22,8 @@ export interface CodeSession {
 }
 
 export interface CodeOptions extends CodeSessionOptions {
+  /** Create a fresh interpreter for this run and delete it afterwards. Incompatible with sessionId. */
+  isolated?: boolean;
   /** Use this interpreter's language and state instead of the shared interpreter. */
   sessionId?: string;
   /** Seconds before the toolbox interrupts the run. Defaults to 600. */
@@ -134,15 +136,42 @@ async function collect(client: Client, path: string, sessionId: string): Promise
 export async function runCode(client: Client, path: string, enabled: boolean, code: string,
                               options: CodeOptions = {}): Promise<CodeResult> {
   const route = base(path, enabled) + "/processes";
-  const { sessionId, cwd, env, timeout = 600 } = options;
-  const body = {
-    kind: "code", code, sessionId: sessionId === undefined ? undefined : validID(sessionId),
-    language: sessionId && options.language === undefined ? undefined : language(options.language),
-    cwd: cwd === undefined ? undefined : absolute(cwd), env, timeoutMs: processTimeout(timeout === 0 ? 600 : timeout),
-  };
+  const { sessionId, cwd, env, timeout = 600, isolated = false } = options;
+  if (typeof isolated !== "boolean" || (isolated && sessionId !== undefined)) {
+    throw new SandboxError("Use isolated: true without sessionId.");
+  }
+  const timeoutMs = processTimeout(timeout === 0 ? 600 : timeout);
+  if (!isolated) {
+    return execute(client, route, {
+      kind: "code", code, sessionId: sessionId === undefined ? undefined : validID(sessionId),
+      language: sessionId && options.language === undefined ? undefined : language(options.language),
+      cwd: cwd === undefined ? undefined : absolute(cwd), env, timeoutMs,
+    });
+  }
+
+  const session = await createCodeSession(client, path, enabled, options);
+  let result: CodeResult;
+  try {
+    result = await execute(client, route, { kind: "code", code, sessionId: session.id, timeoutMs });
+  } catch (error) {
+    try {
+      await deleteCodeSession(client, path, enabled, session.id);
+    } catch (cleanup) {
+      throw new AggregateError([error, cleanup], "Code execution and interpreter cleanup failed.");
+    }
+    throw error;
+  }
+  await deleteCodeSession(client, path, enabled, session.id);
+  return result;
+}
+
+async function execute(client: Client, route: string, body: { sessionId?: string; [key: string]: unknown }): Promise<CodeResult> {
   const initial = await client.call<{ id: string; sessionId: string }>("POST", route, { body });
   const process = route + "/" + encodeURIComponent(validID(initial.id));
   try {
+    if (body.sessionId !== undefined && initial.sessionId !== body.sessionId) {
+      throw new SandboxError("VMPal started code in a different interpreter session.");
+    }
     return await collect(client, process, initial.sessionId);
   } catch (error) {
     // Only interrupt this run. Keep the interpreter and any later runs intact.

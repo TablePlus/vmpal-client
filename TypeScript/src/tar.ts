@@ -21,7 +21,7 @@ function octal(value: number, size: number): Buffer {
 
 type Entry = { name: string; mode: number; size: number; time: number; type: string; link?: string };
 
-function header(entry: Entry): Buffer {
+function header(entry: Entry, ustar = false): Buffer {
   const blocks: Buffer[] = [];
   const name = Buffer.from(entry.name);
   const link = Buffer.from(entry.link ?? "");
@@ -42,7 +42,7 @@ function header(entry: Entry): Buffer {
   block.fill(" ", 148, 156);
   block.write(entry.type, 156);
   link.copy(block, 157, 0, 100);
-  block.write("ustar  \0", 257);
+  block.write(ustar ? "ustar\x0000" : "ustar  \0", 257);
   const sum = block.reduce((total, byte) => total + byte, 0);
   block.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
   blocks.push(block);
@@ -51,6 +51,16 @@ function header(entry: Entry): Buffer {
 
 function padding(size: number): Buffer {
   return Buffer.alloc((BLOCK - (size % BLOCK)) % BLOCK);
+}
+
+/** Only regular in-memory entries with validated USTAR names. No filesystem access. */
+export function packBuild(files: ReadonlyMap<string, Buffer>): Buffer {
+  const blocks: Buffer[] = [];
+  for (const [name, data] of files) {
+    blocks.push(header({ name, mode: 0o644, size: data.length, time: 0, type: "0" }, true), data, padding(data.length));
+  }
+  blocks.push(Buffer.alloc(BLOCK * 2));
+  return Buffer.concat(blocks);
 }
 
 /** source as name, or with "" a folder's contents. Links stay links. */
@@ -294,7 +304,10 @@ async function move(item: string, target: string): Promise<void> {
 }
 
 /** Moves item to target: folders are merged, files and links replaced, nothing else removed. */
-export async function merge(item: string, target: string): Promise<void> {
+export async function merge(item: string, target: string, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   await check(item, target);
+  // Finish an in-progress merge to avoid a partially replaced directory.
+  signal?.throwIfAborted();
   await move(item, target);
 }

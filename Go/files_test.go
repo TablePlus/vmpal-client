@@ -3,6 +3,7 @@ package vmpal
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +13,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func fileBox(t *testing.T, handler http.HandlerFunc) *Sandbox {
@@ -193,5 +196,162 @@ func TestKeyedSingleFileDefaultUpload(t *testing.T) {
 		if err := box.Upload(t.Context(), item, dest); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestTransferProgress(t *testing.T) {
+	payload := bytes.Repeat([]byte("payload"), 64<<10)
+	t.Run("empty file", func(t *testing.T) {
+		testTransferProgress(t, true, false, false, nil)
+	})
+	for _, keyed := range []bool{false, true} {
+		for _, directory := range []bool{false, true} {
+			for _, interrupt := range []bool{false, true} {
+				t.Run(fmt.Sprintf("keyed=%t/dir=%t/cancel=%t", keyed, directory, interrupt), func(t *testing.T) {
+					testTransferProgress(t, keyed, directory, interrupt, payload)
+				})
+			}
+		}
+	}
+}
+
+func testTransferProgress(t *testing.T, keyed, directory, interrupt bool, data []byte) {
+	dir := t.TempDir()
+	source, name := filepath.Join(dir, "app"), "app"
+	if err := os.WriteFile(source, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if directory {
+		source, name = dir, ""
+	}
+	upload, download := data, data
+	if !keyed || directory {
+		var up, down bytes.Buffer
+		if err := Pack(&up, source, name); err != nil {
+			t.Fatal(err)
+		}
+		if err := Pack(&down, source, "root"); err != nil {
+			t.Fatal(err)
+		}
+		upload, download = up.Bytes(), down.Bytes()
+	}
+
+	var cleaned atomic.Int32
+	handle := func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /toolbox/box/files/info":
+			fmt.Fprintf(w, `{"isDir":%t,"permissions":"0600"}`, directory)
+		case "GET /toolbox/box/files/download", "GET /v1/sandboxes/box/archive":
+			w.Write(download)
+		case "POST /toolbox/box/files/upload", "PUT /v1/sandboxes/box/archive":
+			if interrupt {
+				io.Copy(io.Discard, r.Body)
+				return
+			}
+			var stream io.Reader = r.Body
+			if keyed {
+				reader, err := r.MultipartReader()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				stream, err = reader.NextPart()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+			}
+			if got, err := io.ReadAll(stream); err != nil || !bytes.Equal(got, upload) {
+				t.Error("incorrect upload payload", len(got), err)
+			}
+		case "POST /toolbox/box/files/folder", "POST /toolbox/box/files/permissions":
+			if interrupt {
+				t.Error("completed upload after cancellation")
+			}
+		case "POST /toolbox/box/processes":
+			fmt.Fprint(w, `{"id":"tar","state":"terminal","reason":"exited","exitCode":0,"logs":{"eof":true}}`)
+		case "DELETE /toolbox/box/files":
+			if !strings.HasPrefix(r.URL.Query().Get("path"), "/tmp/.vmpal-") {
+				t.Error("unexpected cleanup", r.URL)
+			}
+			cleaned.Add(1)
+		default:
+			t.Error("unexpected operation", r.Method, r.URL)
+			w.WriteHeader(400)
+		}
+	}
+	var box *Sandbox
+	if keyed {
+		box = interpreterTestBox(t, "", handle)
+	} else {
+		box = fileBox(t, handle)
+	}
+	target := filepath.Join(t.TempDir(), "target")
+	if interrupt {
+		if err := os.WriteFile(target, []byte("original"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, op := range []string{"upload", "download"} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		last := int64(-1)
+		calls := 0
+		opts := TransferOptions{OnProgress: func(n int64) {
+			if n <= last {
+				t.Error("non-increasing progress", last, n)
+			}
+			last, calls = n, calls+1
+			if interrupt {
+				cancel()
+			}
+		}}
+		var err error
+		want := len(upload)
+		if op == "upload" {
+			err = box.Upload(ctx, source, "", opts)
+		} else {
+			want = len(download)
+			err = box.Download(ctx, "remote", target, opts)
+		}
+		cancel()
+		if interrupt {
+			if !errors.Is(err, context.Canceled) || calls != 1 || last >= int64(want) {
+				t.Fatalf("%s cancellation: calls=%d bytes=%d err=%v", op, calls, last, err)
+			}
+		} else if err != nil || last != int64(want) || (want == 0 && calls != 1) || (want > 0 && calls < 2) {
+			t.Fatalf("%s: calls=%d bytes=%d want=%d err=%v", op, calls, last, want, err)
+		}
+	}
+	if keyed && directory && cleaned.Load() != 2 {
+		t.Error("temporary archives were not removed")
+	}
+	if items, err := os.ReadDir(filepath.Dir(target)); err != nil || len(items) != 1 {
+		t.Error("staging directory leaked", err)
+	}
+	if interrupt {
+		data = []byte("original")
+	} else if directory {
+		target = filepath.Join(target, "app")
+	}
+	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, data) {
+		t.Error("unexpected destination content", err)
+	}
+}
+
+func TestTransferValidation(t *testing.T) {
+	box := fileBox(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected request") })
+	target := filepath.Join(t.TempDir(), "new", "target")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, transfer := range []func(context.Context, string, string, ...TransferOptions) error{box.Upload, box.Download} {
+		if err := transfer(ctx, "missing", target); !errors.Is(err, context.Canceled) {
+			t.Error("missed pre-canceled transfer", err)
+		}
+		if err := transfer(t.Context(), "missing", target, TransferOptions{}, TransferOptions{}); err == nil || !strings.Contains(err.Error(), "TransferOptions") {
+			t.Error("accepted multiple transfer options", err)
+		}
+	}
+	if _, err := os.Stat(filepath.Dir(target)); !os.IsNotExist(err) {
+		t.Fatal("created a directory for an invalid transfer")
 	}
 }

@@ -162,17 +162,33 @@ class CodeMixin:
         self._client.call("DELETE", self._code_toolbox() + "/sessions/" + _fleet.segment(session_id))
 
     def run_code(self, code: str, *, language: CodeLanguage | None = None, session_id: str | None = None,
-                 cwd: str | None = None, env: Mapping[str, str] | None = None, timeout: float = 600) -> CodeResult:
+                 cwd: str | None = None, env: Mapping[str, str] | None = None, timeout: float = 600,
+                 isolated: bool = False) -> CodeResult:
         """Evaluate code in an image with Python or Node installed. TypeScript requires Node 22.13+.
 
-        Without a session_id, calls share a per-language interpreter (Python by default).
-        The interpreter keeps its initial directory, environment and variables. Timeout is in seconds.
+        Calls share a per-language interpreter (Python by default) unless session_id is
+        supplied or isolated=True requests a fresh interpreter for this call only.
+        Isolation resets interpreter state. Files remain shared. Timeout is in seconds.
         """
         base = self._code_toolbox() + "/processes"
         if not isinstance(code, str):
             raise SandboxError("Code must be a string.")
-        body = _settings(cwd, env)
-        body.update(kind="code", code=code, timeoutMs=_milliseconds(timeout) or 600_000)
+        if type(isolated) is not bool or (isolated and session_id is not None):
+            raise SandboxError("Use isolated=True without a session_id, or isolated=False.")
+        body: dict[str, Any] = {"kind": "code", "code": code, "timeoutMs": _milliseconds(timeout) or 600_000}
+        if isolated:
+            session = self.create_code_session(language="python" if language is None else language, cwd=cwd, env=env)
+            body["sessionId"] = session.id
+            try:
+                result = self._evaluate(base, body)
+            except BaseException:
+                # Preserve the original failure even if the interpreter has already exited.
+                with suppress(Exception):
+                    self.delete_code_session(session.id)
+                raise
+            self.delete_code_session(session.id)
+            return result
+        body.update(_settings(cwd, env))
         if session_id is not None:
             _fleet.segment(session_id)
             body["sessionId"] = session_id
@@ -180,6 +196,9 @@ class CodeMixin:
             body["language"] = _language(language)
         elif session_id is None:
             body["language"] = "python"
+        return self._evaluate(base, body)
+
+    def _evaluate(self, base: str, body: dict[str, Any]) -> CodeResult:
         # Submitting code can change state. Only reads can be retried.
         initial = self._client.call("POST", base, body=body)
         if not isinstance(initial.get("id"), str):
@@ -188,6 +207,8 @@ class CodeMixin:
         try:
             if not isinstance(initial.get("sessionId"), str) or not initial["sessionId"]:
                 raise SandboxError("Missing interpreter session ID.")
+            if "sessionId" in body and initial["sessionId"] != body["sessionId"]:
+                raise SandboxError("VMPal returned a different interpreter session ID.")
             return _collect(self._client, path, initial["sessionId"])
         except BaseException:
             # Interrupt only this evaluation, never a later run in the same interpreter.

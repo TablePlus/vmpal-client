@@ -8,11 +8,14 @@ import re
 import socket
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from time import time
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import unquote
+from urllib.parse import unquote, urlencode
 
-from ._client import CHUNK, Client, SandboxError, _message
+from ._client import CHUNK, Client, SandboxError
+from ._errors import refusal
 from ._fleet import absolute
 
 _LIMIT = 16 << 20
@@ -32,6 +35,23 @@ class FileInfo:
     group: str
     mod_time: str
     modified_at: str
+
+
+@dataclass(frozen=True)
+class FileReplaceResult:
+    file: str
+    success: bool
+    error: str | None
+
+
+@dataclass(frozen=True)
+class SignedFileLink:
+    """Keep this URL private. Anyone holding it can use it until expiry."""
+
+    url: str = field(repr=False)
+    method: str
+    path: str
+    expires_at: str
 
 
 @dataclass(frozen=True)
@@ -139,8 +159,7 @@ def _parse(body: bytes) -> Any:
 
 def _check_status(client: Client, response: http.client.HTTPResponse) -> None:
     if not 200 <= response.status < 300:
-        message = str(_message(response.status, _read(response, 1 << 20)))
-        raise SandboxError(client.redacted(message), response.status)
+        raise refusal(response.status, _read(response, 1 << 20), response.getheader("Retry-After"), client.redacted)
 
 
 class _FileAPI:
@@ -168,7 +187,7 @@ class _FileAPI:
 
         try:
             connection, response = self._client.open(method, self._target(route), query or {}, headers,
-                                                     600 if route == "/git/clone" else 85, send if parts else None)
+                                                     600 if route in ("/git/clone", "/git/push", "/git/pull") else 85, send if parts else None)
             try:
                 with response:
                     _check_status(self._client, response)
@@ -198,6 +217,65 @@ class ExtendedFiles(_FileAPI):
 
     def stat(self, path: str) -> FileInfo:
         return _metadata(self._json("GET", "/files/info", {"path": _path(path)}))
+
+    def chmod(self, path: str, *, mode: str | None = None, owner: str | None = None, group: str | None = None) -> None:
+        """Set octal permissions such as "755", the owner, the group, or any combination."""
+        if mode is None and owner is None and group is None:
+            raise SandboxError("Specify at least one of mode, owner or group.")
+        query = {"path": _path(path)}
+        if mode is not None:
+            if not re.fullmatch(r"[0-7]{1,4}", _text(mode)):
+                raise SandboxError("Provide an octal mode such as 755.")
+            query["mode"] = mode
+        if owner is not None:
+            query["owner"] = _text(owner)
+        if group is not None:
+            query["group"] = _text(group)
+        self._json("POST", "/files/permissions", query)
+
+    def replace(self, files: Sequence[str], pattern: str, value: str) -> list[FileReplaceResult]:
+        """Replace literal text in each file. Check each result for partial failures."""
+        names = _paths(files)
+        if not isinstance(pattern, str) or not pattern or not isinstance(value, str):
+            raise SandboxError("Provide a nonempty search string and a replacement string.")
+        raw = self._json("POST", "/files/replace", body={"files": names, "pattern": pattern, "newValue": value})
+        if not isinstance(raw, list) or len(raw) != len(names):
+            raise SandboxError("Incomplete file replacement response.")
+        result = []
+        for name, item in zip(names, raw):
+            if (not isinstance(item, dict) or item.get("file") != name or type(item.get("success")) is not bool
+                    or not isinstance(item.get("error"), (str, type(None)))):
+                raise SandboxError("Invalid file replacement response.")
+            result.append(FileReplaceResult(name, item["success"], item.get("error")))
+        return result
+
+    def _signed_file(self, path: str, method: str, seconds: int) -> SignedFileLink:
+        toolbox = self._target("")
+        if type(seconds) is not int or not 1 <= seconds <= 604800:
+            raise SandboxError("File link lifetime must be 1 to 604800 whole seconds.")
+        path = _path(path)
+        expires = int(time()) + seconds
+        stamp = datetime.fromtimestamp(expires, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        body = {"method": method, "path": path, "expires_at": stamp}
+        route = "/sandboxes/" + toolbox.split("/")[-1] + "/files/sign"
+        raw = self._client.call("POST", route, body=body)
+        signature = raw.get("signature") if isinstance(raw, dict) else None
+        if (not isinstance(signature, str) or not re.fullmatch(r"[\w-]+", signature, re.ASCII)
+                or any(raw.get(key) != value for key, value in body.items()) or not self._client._found):
+            raise SandboxError("Invalid signed file link.")
+        # Keep the endpoint pinned, even if the server returned an internal address.
+        query = urlencode({"path": path, "expires": expires, "signature": signature})
+        operation = "download" if method == "GET" else "upload"
+        url = f"{self._client._found[0]}{toolbox}/files/{operation}?{query}"
+        return SignedFileLink(url, method, path, stamp)
+
+    def presigned_download_url(self, path: str, *, expires_in_seconds: int = 60) -> SignedFileLink:
+        """Create a temporary GET link. The URL grants access without the client key."""
+        return self._signed_file(path, "GET", expires_in_seconds)
+
+    def presigned_upload_url(self, path: str, *, expires_in_seconds: int = 60) -> SignedFileLink:
+        """Create a temporary POST link. Send multipart/form-data with a part named file."""
+        return self._signed_file(path, "POST", expires_in_seconds)
 
     def mkdir(self, path: str) -> None:
         """Create a directory and any missing parents."""

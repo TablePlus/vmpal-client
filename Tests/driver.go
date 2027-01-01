@@ -23,6 +23,9 @@ var (
 type request struct {
 	X, Y, DeltaX, DeltaY                                  int
 	Text, Key                                             string
+	FromX, FromY, ToX, ToY                                int
+	DurationMs                                            *int
+	Role, Ref, Value                                      string
 	Number                                                int `json:"id_"`
 	Op, ID, Name, Image, VM, Box, Path, Archive, From, To string
 	Command                                               json.RawMessage
@@ -46,16 +49,19 @@ func (r request) run(ctx context.Context) (any, error) {
 			var opts struct {
 				vmpal.CloneOptions
 				AllowDomains, Secrets []string
+				IdempotencyKey        string
 			}
 			if err = json.Unmarshal(r.Options, &opts); err != nil {
 				return nil, err
 			}
+			opts.CloneOptions.IdempotencyKey = opts.IdempotencyKey
 			opts.CloneOptions.AllowDomains, opts.CloneOptions.Secrets = opts.AllowDomains, opts.Secrets
 			box, err = client.CreateFromVM(ctx, r.VM, &opts.CloneOptions)
 		} else {
 			var opts struct {
 				vmpal.CreateOptions
 				AllowDomains, Secrets []string
+				IdempotencyKey        string
 				Keep                  bool
 				Timeout               float64
 			}
@@ -64,6 +70,7 @@ func (r request) run(ctx context.Context) (any, error) {
 			}
 			opts.CreateOptions.Timeout = time.Duration(opts.Timeout * float64(time.Second))
 			opts.CreateOptions.Keep = opts.Keep
+			opts.CreateOptions.IdempotencyKey = opts.IdempotencyKey
 			opts.CreateOptions.AllowDomains, opts.CreateOptions.Secrets = opts.AllowDomains, opts.Secrets
 			box, err = client.Create(ctx, r.Image, &opts.CreateOptions)
 		}
@@ -110,6 +117,42 @@ func (r request) run(ctx context.Context) (any, error) {
 		return box.Computer.Screenshot(ctx)
 	case "tree":
 		return box.Computer.Tree(ctx)
+	case "display":
+		return box.Computer.Display(ctx)
+	case "windows":
+		return box.Computer.Windows(ctx)
+	case "find":
+		return box.Computer.Find(ctx, &vmpal.FindOptions{Name: r.Name, Role: r.Role})
+	case "position":
+		return box.Computer.Position(ctx)
+	case "clickElement":
+		return nil, box.Computer.ClickElement(ctx, r.Ref)
+	case "clickText":
+		return nil, box.Computer.ClickText(ctx, r.Name)
+	case "focus":
+		return nil, box.Computer.Focus(ctx, r.Ref)
+	case "setValue":
+		return nil, box.Computer.SetValue(ctx, r.Ref, r.Value)
+	case "drag":
+		if r.DurationMs == nil {
+			return nil, box.Computer.Drag(ctx, r.FromX, r.FromY, r.ToX, r.ToY)
+		}
+		return nil, box.Computer.Drag(ctx, r.FromX, r.FromY, r.ToX, r.ToY, time.Duration(*r.DurationMs)*time.Millisecond)
+	case "holdKey":
+		if r.DurationMs == nil {
+			return nil, errors.New("missing durationMs")
+		}
+		return nil, box.Computer.HoldKey(ctx, r.Key, time.Duration(*r.DurationMs)*time.Millisecond)
+	case "keyDown":
+		return nil, box.Computer.KeyDown(ctx, r.Key)
+	case "keyUp":
+		return nil, box.Computer.KeyUp(ctx, r.Key)
+	case "mouseDown":
+		return nil, box.Computer.MouseDown(ctx)
+	case "mouseUp":
+		return nil, box.Computer.MouseUp(ctx)
+	case "releaseInput":
+		return nil, box.Computer.ReleaseInput(ctx)
 	case "click":
 		return nil, box.Computer.Click(ctx, r.X, r.Y)
 	case "move":
@@ -184,6 +227,9 @@ func answer(r request) {
 		switch {
 		case errors.As(err, &api):
 			reply["status"] = api.Status
+			if errors.Is(err, vmpal.ErrNotFound) {
+				reply["kind"] = "NotFoundError"
+			}
 		case errors.As(err, &failed):
 			reply["kind"], reply["result"] = "CommandFailed", failed.Result
 		case errors.Is(err, vmpal.ErrNotRunning):

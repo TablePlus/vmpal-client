@@ -1,6 +1,6 @@
-// Package vmpal runs commands in disposable sandboxes created from Linux images
-// or existing VMs. A zero Client reads VMPAL_V1_API_URL and VMPAL_API_KEY,
-// or discovers the local VMPal engine if both are unset.
+// Package vmpal runs commands in disposable sandboxes or directly on Fleet
+// computers. The sandbox Client reads VMPAL_V1_API_URL and VMPAL_API_KEY
+// or discovers the local engine. NewFleetClient requires a separate Fleet token.
 package vmpal
 
 import (
@@ -31,7 +31,8 @@ type Client struct {
 	mu               sync.Mutex
 	local            *Client // most recently selected discovery socket
 	found            *endpoint
-	keyed            bool // Settings or Fleet, set on the resolved copy only
+	builds           []BuildResult // Completed local builds, protected by mu.
+	keyed            bool          // Settings or Fleet, set on the resolved copy only
 }
 
 type endpoint struct {
@@ -42,8 +43,13 @@ type endpoint struct {
 
 // SandboxError describes a refusal from the engine. Status is zero for a local failure.
 type SandboxError struct {
-	Status  int
-	Message string
+	Status        int
+	Message       string
+	Code          string
+	TraceID       string
+	RetryAfter    time.Duration // Server hint. Zero also represents an absent header.
+	HasRetryAfter bool
+	Retryable     bool // An explicit, temporary refusal for lack of sandbox capacity.
 }
 
 func (e *SandboxError) Error() string { return e.Message }
@@ -58,15 +64,6 @@ var transport = &http.Transport{
 	TLSHandshakeTimeout:   15 * time.Second,
 	DisableKeepAlives:     true,
 	DisableCompression:    true,
-}
-
-func refusal(res *http.Response) error {
-	defer res.Body.Close()
-	var reply struct{ Message string }
-	if json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&reply) != nil || reply.Message == "" {
-		reply.Message = fmt.Sprintf("VMPal answered %d.", res.StatusCode)
-	}
-	return &SandboxError{Status: res.StatusCode, Message: reply.Message}
 }
 
 // Keep one shared discovery cache for the current socket. If the caller switches
@@ -141,23 +138,14 @@ func (c *Client) configured() (*Client, error) {
 	}
 	address, key := c.URL, c.Key
 	u, k := "URL", "Key"
-	if address == "" && key == "" {
-		// Keep the same migration paths as the Python and TypeScript SDKs.
-		for _, pair := range [][2]string{
-			{"VMPAL_V1_API_URL", "VMPAL_API_KEY"},
-			{"VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY"},
-			{"DAYTONA_V2_API_URL", "DAYTONA_API_KEY"},
-		} {
-			a, b := os.Getenv(pair[0]), os.Getenv(pair[1])
-			if a == "" && b == "" {
-				continue
-			}
-			if address != "" || key != "" {
-				return nil, fmt.Errorf("use only one URL and key pair, found both %s and %s", u, pair[0])
-			}
-			u, k, address, key = pair[0], pair[1], a, b
-		}
+	fromEnv := address == "" && key == ""
+	if fromEnv {
+		u, k = "VMPAL_V1_API_URL", "VMPAL_API_KEY"
+		address, key = os.Getenv(u), os.Getenv(k)
 		if address == "" && key == "" {
+			if os.Getenv("VMPAL_SANDBOX_URL") != "" || os.Getenv("VMPAL_SANDBOX_KEY") != "" {
+				return nil, errors.New("VMPAL_SANDBOX_URL and VMPAL_SANDBOX_KEY are no longer supported. Use VMPAL_V1_API_URL and VMPAL_API_KEY for Settings or Fleet, or VMPAL_SANDBOX_SOCKET for local discovery")
+			}
 			return c.localClient(os.Getenv("VMPAL_SANDBOX_SOCKET"))
 		}
 	}
@@ -168,13 +156,8 @@ func (c *Client) configured() (*Client, error) {
 		return nil, fmt.Errorf("invalid %s", u)
 	}
 	address = strings.TrimRight(address, "/")
-	keyed := true
-	switch u {
-	case "URL":
-		keyed = !strings.HasSuffix(address, "/v1")
-	case "VMPAL_SANDBOX_URL":
-		keyed = strings.HasSuffix(address, "/v1/sandbox")
-	}
+	// A client resolved from the environment remains keyed if reused internally.
+	keyed := c.keyed || fromEnv || !strings.HasSuffix(address, "/v1")
 	return &Client{URL: address, Key: key, keyed: keyed}, nil
 }
 
@@ -211,6 +194,10 @@ func (c *Client) open(ctx context.Context, method, path string, q url.Values, pa
 // Do not replay a streamed upload. Retrying a JSON create is safe only when
 // the server refused authentication or the connection never opened.
 func (c *Client) openResponse(ctx context.Context, method, path string, q url.Values, payload []byte, stream io.Reader) (*http.Response, error) {
+	return c.openConditional(ctx, method, path, q, payload, stream, "")
+}
+
+func (c *Client) openConditional(ctx context.Context, method, path string, q url.Values, payload []byte, stream io.Reader, ifMatch string) (*http.Response, error) {
 	ep, err := c.address(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -228,6 +215,12 @@ func (c *Client) openResponse(ctx context.Context, method, path string, q url.Va
 			return nil, err
 		}
 		req.Header.Set("Authorization", "Bearer "+ep.Key)
+		if method == "GET" && q.Get("follow") == "true" && strings.HasSuffix(req.URL.Path, "/logs") {
+			req.Header.Set("Accept", "text/event-stream")
+		}
+		if ifMatch != "" {
+			req.Header.Set("If-Match", ifMatch)
+		}
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -235,11 +228,17 @@ func (c *Client) openResponse(ctx context.Context, method, path string, q url.Va
 			req.Header.Set("Content-Type", "application/octet-stream")
 			if upload, ok := stream.(*multipartUpload); ok {
 				req.Header.Set("Content-Type", upload.contentType)
-			} else if strings.HasSuffix(req.URL.Path, "/archive") {
+			} else if strings.HasSuffix(req.URL.Path, "/archive") || strings.HasSuffix(req.URL.Path, "/images/build") {
 				req.Header.Set("Content-Type", "application/x-tar")
 			}
 		}
-		res, err := transport.RoundTrip(req)
+		sender := transport
+		if method == "POST" && strings.HasSuffix(req.URL.Path, "/images/build") {
+			// runFleetBuild sets the full deadline. A successful build can take several minutes.
+			sender = transport.Clone()
+			sender.ResponseHeaderTimeout = 0
+		}
+		res, err := sender.RoundTrip(req)
 		var op *net.OpError
 		refused := errors.As(err, &op) && op.Op == "dial"
 		if attempt == 0 && stream == nil && ep.API == 1 && (refused || (res != nil && res.StatusCode == 401)) {

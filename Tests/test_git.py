@@ -19,7 +19,7 @@ class GitTests(unittest.TestCase):
         self.server = Server(resources.enter_context(scratch()), self.handle, key="fake-git-client")
         resources.callback(self.server.stop)
         url = self.server.asked()[1]["url"].removesuffix("/v1")
-        self.client = Client("", (url + "/v1/sandbox", self.server.key, True))
+        self.client = Client("", (url + "/v1/sandbox", self.server.key))
         self.git = Sandbox("box", _bound=self.client).git
         self.calls = []
 
@@ -69,7 +69,7 @@ class GitTests(unittest.TestCase):
         for prefix in ("", "/v1/sandbox"):
             with self.subTest(prefix=prefix):
                 url = self.server.asked()[1]["url"].removesuffix("/v1") + prefix
-                git = Sandbox("box", _bound=Client("", (url, self.server.key, True))).git
+                git = Sandbox("box", _bound=Client("", (url, self.server.key))).git
                 with mock.patch.object(Client, "current", side_effect=AssertionError("changed client")):
                     git.add("my repo", ("docs/one file.md", "-name"))
                     git.add("my repo", ["."])

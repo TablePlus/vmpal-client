@@ -1,6 +1,6 @@
-import { setTimeout as delay } from "node:timers/promises";
 import { SandboxError, type Client } from "./client.ts";
 import { absolute, toolbox, validID } from "./fleet.ts";
+import { logCursor, nextToolboxLogs, processTimeout, writeStdin } from "./process-io.ts";
 
 export interface PTYOptions {
   /** Defaults to the image's interactive shell. */
@@ -29,47 +29,6 @@ export interface PTYExit {
   signal: string | null;
 }
 
-interface Page {
-  frames: { channel: string; data: string }[];
-  nextCursor: string;
-  truncatedHead?: boolean;
-  eof: boolean;
-}
-
-export function processTimeout(seconds: number): number {
-  if (!Number.isFinite(seconds) || seconds < 0 || seconds > 9_223_372_036) {
-    throw new SandboxError("Use a non-negative process timeout in seconds.");
-  }
-  return Math.ceil(seconds * 1000);
-}
-
-// A toolbox log is a ring. An expired cursor resumes at the oldest frame
-// available, with a gap reported exactly once.
-export async function nextToolboxLogs(client: Client, path: string, cursor: string, encoding: "base64" | "text",
-                                      signal?: AbortSignal): Promise<Page> {
-  let after = cursor;
-  for (;;) {
-    signal?.throwIfAborted();
-    let page: Page;
-    try {
-      page = await client.call<Page>("GET", path + "/logs", { query: { cursor: after, encoding }, again: true, signal });
-    } catch (error) {
-      if (!(error instanceof SandboxError && error.status === 409 && after !== "0")) throw error;
-      after = "0";
-      continue;
-    }
-    if (page.frames.length || page.eof) {
-      if (!/^\d+$/.test(page.nextCursor) || BigInt(page.nextCursor) < BigInt(cursor) ||
-          (page.frames.length && BigInt(page.nextCursor) === BigInt(cursor))) {
-        throw new SandboxError("Invalid toolbox log cursor.");
-      }
-      page.truncatedHead = after === "0" && (cursor !== "0" || !!page.truncatedHead);
-      return page;
-    }
-    await delay(100, undefined, { signal });
-  }
-}
-
 function dimensions(cols: number, rows: number) {
   if (![cols, rows].every(n => Number.isInteger(n) && n >= 1 && n <= 65535)) {
     throw new SandboxError("Terminal columns and rows must be between 1 and 65535.");
@@ -86,7 +45,8 @@ export class PTY {
   #cursor = "0";
   #eof = false;
 
-  constructor(client: Client, path: string, id: string) {
+  constructor(client: Client, path: string, id: string, cursor = "0") {
+    this.#cursor = logCursor(cursor);
     this.id = validID(id);
     this.#client = client;
     this.#path = path + "/" + encodeURIComponent(this.id);
@@ -115,8 +75,15 @@ export class PTY {
 
   /** Send input exactly as supplied. Include a newline to submit a command. */
   async write(data: Uint8Array | string): Promise<void> {
-    const bytes = typeof data === "string" ? Buffer.from(data) : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-    await this.#client.call("POST", this.#path + "/stdin", { body: { encoding: "base64", data: bytes.toString("base64") } });
+    await writeStdin(this.#client, this.#path, data);
+  }
+
+  /** Pass to box.pty.connect() to resume after the last read. */
+  get cursor(): string { return this.#cursor; }
+
+  /** Stop the terminal and remove its record and logs. */
+  async delete(): Promise<void> {
+    await this.#client.call("DELETE", this.#path);
   }
 
   async resize(cols: number, rows: number): Promise<void> {

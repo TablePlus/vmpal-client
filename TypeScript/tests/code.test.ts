@@ -97,3 +97,72 @@ test("code and session operations require a keyed Linux sandbox and validate pat
   await assert.rejects(deleteCodeSession(client, box, true, ".."), SandboxError);
   await assert.rejects(runCode(client, box, true, "1", { timeout: NaN }), SandboxError);
 });
+
+test("isolated runs get separate interpreters and release them after normal and guest failures", async () => {
+  const created: string[] = [], removed: string[] = [];
+  const client = {
+    async call(method: string, route: string, { body }: any = {}) {
+      if (route.endsWith("/sessions")) {
+        assert.deepEqual(body, { kernel: "typescript", cwd: "/workspace/src", env: { X: "1" } });
+        const id = "ctx_" + created.length;
+        created.push(id);
+        return { ...session, id };
+      }
+      if (route.endsWith("/processes")) {
+        assert.deepEqual(body, { kind: "code", code: "run", sessionId: body.sessionId, timeoutMs: 1000 });
+        assert.ok(created.includes(body.sessionId));
+        return { id: body.sessionId, sessionId: body.sessionId };
+      }
+      if (route.endsWith("/logs")) return { frames: [], eof: true, nextCursor: "0" };
+      if (method === "DELETE") {
+        removed.push(route.split("/").at(-1)!);
+        return;
+      }
+      return { state: "terminal", reason: "exited", exitCode: route.endsWith("ctx_0") ? 0 : 1 };
+    },
+  } as unknown as Client;
+  const results = await Promise.all([0, 1].map(() => runCode(client, box, true, "run",
+    { isolated: true, language: "typescript", cwd: "src", env: { X: "1" }, timeout: 1 })));
+  assert.deepEqual(created, ["ctx_0", "ctx_1"]);
+  assert.deepEqual(results.map(r => r.sessionId), created);
+  assert.deepEqual(results.map(r => r.ok), [true, false]);
+  assert.deepEqual(removed.sort(), created);
+});
+
+test("isolated sessions clean up after failed process creation and report both failures", async () => {
+  let starts = 0, deletes = 0;
+  const failure = new SandboxError("Failed to start");
+  const cleanup = new SandboxError("Failed to clean up");
+  const client = {
+    async call(method: string, route: string) {
+      if (route.endsWith("/sessions")) { starts++; return session; }
+      if (route.endsWith("/processes")) throw failure;
+      assert.equal(method + " " + route, "DELETE /toolbox/linux/sessions/ctx_x");
+      if (++deletes === 2) throw cleanup;
+    },
+  } as unknown as Client;
+  await assert.rejects(runCode(client, box, true, "run", { isolated: true, sessionId: "ctx_x" }), /sessionId/);
+  await assert.rejects(runCode(client, box, true, "run", { isolated: true, timeout: -1 }), /timeout/);
+  assert.equal(starts, 0);
+  await assert.rejects(runCode(client, box, true, "run", { isolated: true }), err => err === failure);
+  await assert.rejects(runCode(client, box, true, "run", { isolated: true }), err => {
+    assert(err instanceof AggregateError);
+    assert.deepEqual(err.errors, [failure, cleanup]);
+    return true;
+  });
+  assert.equal(starts, 2);
+  assert.equal(deletes, 2);
+});
+
+test("an isolated run rejects a mismatched session and deletes only its own interpreter", async () => {
+  const calls: string[] = [];
+  const client = {
+    async call(method: string, route: string) {
+      if (route.endsWith("/sessions")) return session;
+      if (route.endsWith("/processes")) return { id: "p", sessionId: "other" };
+      calls.push(method + " " + route);
+    },
+  } as unknown as Client;
+  await assert.rejects(runCode(client, box, true, "run", { isolated: true }), /different interpreter/);
+  assert.deepEqual(calls, ["POST /toolbox/linux/processes/p/signals", "DELETE /toolbox/linux/sessions/ctx_x"]);
+});

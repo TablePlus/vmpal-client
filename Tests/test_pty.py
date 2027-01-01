@@ -13,7 +13,7 @@ from vmpal._client import Client
 
 class TerminalTests(unittest.TestCase):
     def setUp(self):
-        self.client = Client("", ("http://127.0.0.1:1", "fake-key", True))
+        self.client = Client("", ("http://127.0.0.1:1", "fake-key"))
         self.box = Sandbox("box", _bound=self.client)
 
     def test_fleet_terminal(self):
@@ -39,8 +39,8 @@ class TerminalTests(unittest.TestCase):
             server = Server(folder, handle, key="original")
             try:
                 url = server.asked()[1]["url"] + "/sandbox"
-                box = Sandbox("box", _bound=Client("", (url, server.key, True)))
-                term = box.start_pty(["sh", "-i"], cols=100, cwd="app", timeout=1.5)
+                box = Sandbox("box", _bound=Client("", (url, server.key)))
+                term = box.pty.start(["sh", "-i"], cols=100, cwd="app", timeout=1.5)
                 with patch.dict(os.environ, {"VMPAL_API_KEY": "other", "VMPAL_V1_API_URL": "invalid"}):
                     self.assertIsInstance(term, PTY)
                     self.assertEqual(term.id, "p")
@@ -72,7 +72,7 @@ class TerminalTests(unittest.TestCase):
         with patch.object(Client, "call", side_effect=[{"id": "p"}, empty, output,
                                                        {"reason": "timed_out", "exitCode": None, "signal": None},
                                                        {"state": "terminal", "reason": "timed_out"}]) as call:
-            term = self.box.start_pty()
+            term = self.box.pty.start()
             with self.assertRaises(TimeoutError):
                 term.read(timeout=0.02)
             with self.assertRaises(TimeoutError):
@@ -85,8 +85,8 @@ class TerminalTests(unittest.TestCase):
         logs = {"frames": [{"channel": "pty", "data": "%bad"}], "nextCursor": "1", "eof": True}
         with patch.object(Client, "call", side_effect=[{"id": ".."}, {"id": "p"}, logs, dict(logs, nextCursor="0")]):
             with self.assertRaises(SandboxError):
-                self.box.start_pty()
-            term = self.box.start_pty()
+                self.box.pty.start()
+            term = self.box.pty.start()
             with self.assertRaisesRegex(SandboxError, "encoding"):
                 term.read()
             with self.assertRaisesRegex(SandboxError, "cursor"):
@@ -97,15 +97,15 @@ class TerminalTests(unittest.TestCase):
             for options in ({"argv": "sh"}, {"cols": 65536}, {"rows": 0}, {"cols": 2.5},
                             {"timeout": -1}, {"timeout": float("nan")}, {"cwd": "../"}):
                 with self.subTest(options=options), self.assertRaises(SandboxError):
-                    self.box.start_pty(**options)
+                    self.box.pty.start(**options)
             for box in [Sandbox("vm_123", _bound=self.client), Sandbox("box", _bound=Client(""))]:
                 with self.assertRaisesRegex(SandboxError, "Settings or Fleet"):
-                    box.start_pty()
+                    box.pty.start()
             call.assert_not_called()
 
     def test_cancel_only_suppresses_terminal_conflict(self):
         with patch.object(Client, "call", side_effect=[{"id": "p"}, SandboxError("finished", 409), SandboxError("gone", 404)]):
-            term = self.box.start_pty()
+            term = self.box.pty.start()
             term.cancel()
             with self.assertRaisesRegex(SandboxError, "gone"):
                 term.cancel()

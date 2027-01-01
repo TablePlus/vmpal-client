@@ -1,8 +1,10 @@
+import { inspect } from "node:util";
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import { CHUNK, SandboxError, type Client, type Query, type Write } from "./client.ts";
 import { absolute, toolbox } from "./fleet.ts";
+import { readFailure } from "./errors.ts";
 
 export interface FileInfo {
   name: string;
@@ -17,6 +19,9 @@ export interface FileInfo {
   modifiedAt: string;
 }
 
+export interface FilePermissionsOptions { mode?: string; owner?: string; group?: string }
+export interface FileReplaceResult { file: string; success: boolean; error: string | null }
+export interface SignedFileLink { url: string; method: "GET" | "POST"; path: string; expiresAt: string }
 export interface FileMatch { file: string; line: number; content: string }
 export interface GrepResult { items: FileMatch[]; skipped: string[] }
 export interface GlobResult { files: string[]; skipped: string[] }
@@ -75,17 +80,36 @@ export class FileAPI {
     if (enabled && client.keyed && /^\/sandboxes\/(?!vm_)[\w-]+$/.test(path)) this.#path = toolbox(path);
   }
 
+  protected async signedFile(path: string, method: "GET" | "POST", seconds: number): Promise<SignedFileLink> {
+    if (!this.#path || !this.#client.apiURL) throw new SandboxError("File links require a Linux image sandbox with a Settings or Fleet key.");
+    if (!Number.isInteger(seconds) || seconds < 1 || seconds > 604800) {
+      throw new SandboxError("File link lifetime must be 1 to 604800 whole seconds.");
+    }
+    path = checkedPath(path);
+    const expires = Math.floor(Date.now() / 1000) + seconds;
+    const expiresAt = new Date(expires * 1000).toISOString().replace(".000Z", "Z");
+    const route = this.#path.replace("/toolbox/", "/sandboxes/") + "/files/sign";
+    const data = await this.#client.call<{ method: string; path: string; expires_at: string; signature: string }>(
+      "POST", route, { body: { method, path, expires_at: expiresAt } },
+    );
+    if (data?.path !== path || data.method !== method || data.expires_at !== expiresAt ||
+        typeof data.signature !== "string" || !/^[\w-]+$/.test(data.signature)) {
+      throw new SandboxError("Invalid signed file link.");
+    }
+    // Keep the configured origin and Fleet prefix even if the server returns an internal URL.
+    const query = new URLSearchParams({ path, expires: String(expires), signature: data.signature });
+    const url = this.#client.apiURL + this.#path + "/files/" + (method === "GET" ? "download" : "upload") + "?" + query;
+    return Object.defineProperty({ url, method, path, expiresAt }, inspect.custom, { value: () => "SignedFileLink { redacted }" });
+  }
+
   protected async request(method: string, route: string, options: {
     query?: Query; headers?: Record<string, string | number>; send?: (write: Write) => Promise<void>; signal?: AbortSignal;
   } = {}): Promise<IncomingMessage> {
     if (!this.#path) throw new SandboxError("Advanced file and Git operations require a Linux image sandbox with a Settings or Fleet client key.");
-    const response = await this.#client.open({ method, path: this.#path + route, timeout: route === "/git/clone" ? 600000 : 85000, ...options });
+    const response = await this.#client.open({ method, path: this.#path + route, timeout: ["/git/clone", "/git/push", "/git/pull"].includes(route) ? 600000 : 85000, ...options });
     const status = response.statusCode ?? 0;
     if (status >= 200 && status < 300) return response;
-    const data = await collect(response, 1 << 20);
-    let message: unknown;
-    try { message = JSON.parse(data.toString()).message; } catch {}
-    throw new SandboxError(typeof message === "string" ? message : "VMPal answered " + status + ".", status);
+    throw await readFailure(response);
   }
 
   protected async json<T>(method: string, route: string, query?: Query, body?: unknown): Promise<T> {
@@ -108,6 +132,51 @@ export class ExtendedFiles extends FileAPI {
 
   async stat(path: string): Promise<FileInfo> {
     return this.json("GET", "/files/info", { path: checkedPath(path) });
+  }
+
+  /** Set octal permissions such as "755", the owner, the group, or any combination. */
+  async chmod(path: string, { mode, owner, group }: FilePermissionsOptions = {}): Promise<void> {
+    const query: Query = { path: checkedPath(path) };
+    if (mode === undefined && owner === undefined && group === undefined) throw new SandboxError("Specify mode, owner or group.");
+    if (mode !== undefined) {
+      if (typeof mode !== "string" || !/^[0-7]{1,4}$/.test(mode)) throw new SandboxError("Provide an octal mode such as 755.");
+      query.mode = mode;
+    }
+    for (const [name, value] of Object.entries({ owner, group })) {
+      if (value === undefined) continue;
+      if (typeof value !== "string" || !value || value.includes("\0") || Buffer.byteLength(value) > 4096) {
+        throw new SandboxError("Invalid file owner or group.");
+      }
+      query[name] = value;
+    }
+    await this.json("POST", "/files/permissions", query);
+  }
+
+  /** Replace literal text in each file. Check the results for partial failures. */
+  async replace(files: readonly string[], pattern: string, value: string): Promise<FileReplaceResult[]> {
+    const names = batchPaths(files);
+    if (typeof pattern !== "string" || !pattern || typeof value !== "string" ||
+        Buffer.from(pattern).toString() !== pattern || Buffer.from(value).toString() !== value) {
+      throw new SandboxError("Provide a nonempty search string and a replacement string.");
+    }
+    const results = await this.json<FileReplaceResult[]>("POST", "/files/replace", undefined, {
+      files: names, pattern, newValue: value,
+    });
+    if (!Array.isArray(results) || results.length !== names.length || results.some((row, i) =>
+      row?.file !== names[i] || typeof row.success !== "boolean" || (row.error !== null && typeof row.error !== "string"))) {
+      throw invalidBatch();
+    }
+    return results;
+  }
+
+  /** Anyone holding this GET URL can download the file until expiry. */
+  async presignedDownloadUrl(path: string, { expiresInSeconds = 60 }: { expiresInSeconds?: number } = {}): Promise<SignedFileLink> {
+    return this.signedFile(path, "GET", expiresInSeconds);
+  }
+
+  /** Send multipart/form-data with a part named file to this temporary POST URL. */
+  async presignedUploadUrl(path: string, { expiresInSeconds = 60 }: { expiresInSeconds?: number } = {}): Promise<SignedFileLink> {
+    return this.signedFile(path, "POST", expiresInSeconds);
   }
 
   async mkdir(path: string): Promise<void> {

@@ -3,12 +3,16 @@
 import contextlib
 import json
 import os
+import threading
+import time
+from email.utils import formatdate
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 from libraries import Server, scratch
-from vmpal import Sandbox, SandboxError
+from vmpal import (Sandbox, SandboxError, AuthenticationError, BadRequestError, CapacityError, ConflictError,
+                   ForbiddenError, NotFoundError, RateLimitError, RequestTimeoutError, ServiceUnavailableError)
 from vmpal._client import Client, _ENV_PAIRS
 from vmpal._lifecycle import Image, Volume
 
@@ -36,14 +40,133 @@ class LifecycleTests(unittest.TestCase):
         self.calls.append((route, json.loads(request.body() or b"{}"), query))
         if not self.steps or self.steps[0][0] != route:
             return 400, {"message": f"Unexpected {route}"}
-        _, status, value = self.steps.pop(0)
+        _, status, value, retry_after = self.steps.pop(0)
+        if retry_after is not None:
+            body = json.dumps(value).encode()
+            request.send_response(status)
+            request.send_header("Retry-After", str(retry_after))
+            request.send_header("Content-Length", str(len(body)))
+            request.end_headers()
+            request.wfile.write(body)
+            return None
         return status, value
 
-    def expect(self, route, value, status=200):
-        self.steps.append((route, status, value))
+    def expect(self, route, value, status=200, retry_after=None):
+        self.steps.append((route, status, value, retry_after))
 
     def tearDown(self):
         self.assertEqual(self.steps, [])
+
+    def test_typed_errors_and_capacity_metadata(self):
+        busy = dict(message="busy", code="LIMIT_EXCEEDED", trace_id="trace-42", retryable=True)
+        self.expect("POST /sandboxes", busy, 429, formatdate(time.time() + 60, usegmt=True))
+        with self.assertRaises(CapacityError) as caught:
+            Sandbox.create("alpine")
+        error = caught.exception
+        self.assertIsInstance(error, RateLimitError)
+        self.assertIsInstance(error, SandboxError)
+        self.assertTrue(error.retryable)
+        self.assertGreater(error.retry_after, 55)
+        self.assertEqual((error.status, str(error), error.code, error.trace_id), (429, "busy", "LIMIT_EXCEEDED", "trace-42"))
+        self.assertEqual(len(self.calls), 1)
+        for status, kind in [(400, BadRequestError), (401, AuthenticationError), (403, ForbiddenError),
+                             (404, NotFoundError), (409, ConflictError), (504, RequestTimeoutError),
+                             (503, ServiceUnavailableError)]:
+            self.expect("POST /sandboxes", busy, status, 0)
+            with self.assertRaises(kind):
+                Sandbox.create("alpine", capacity_retry=1)
+        for data in [dict(code="SANDBOX_CAPACITY_EXHAUSTED"),
+                     dict(code="LIMIT_EXCEEDED", message="All sandbox slots are in use. Try again shortly.")]:
+            self.expect("POST /sandboxes", data, 429)
+            with self.assertRaises(CapacityError):
+                Sandbox.create("alpine")
+
+    def test_capacity_retry_frozen_payload_and_idempotency_key(self):
+        for prefix in ("", "/v1/sandbox"):
+            self.use(prefix)
+            for clone in (False, True):
+                path = "POST /sandboxes/from-vm" if clone else "POST /sandboxes"
+                self.expect(path, dict(message="busy", code="LIMIT_EXCEEDED", retryable=True), 429, 0)
+                self.expect(path, dict(id="vm_x", state="ready") if clone else dict(id="x", status="running"))
+                if clone:
+                    box = Sandbox.create_from_vm("Dev", capacity_retry=1)
+                else:
+                    box = Sandbox.create("alpine", capacity_retry=1)
+                self.assertEqual(box.id, "vm_x" if clone else "x")
+                self.assertEqual(self.calls[-1], self.calls[-2])
+                self.assertTrue(self.calls[-1][1]["idempotency_key"])
+                self.assertNotIn("capacity_retry", self.calls[-1][1])
+
+    def test_explicit_keys_survive_capacity_retries(self):
+        for method, name, route, key, response in [
+            (Sandbox.create, "alpine", "POST /sandboxes", "job-123", dict(id="x", status="running")),
+            (Sandbox.create_from_vm, "Dev", "POST /sandboxes/from-vm",
+             "19a25187-e54d-4f7b-8c6c-25e4bf1dbc36", dict(id="vm_x", state="ready")),
+        ]:
+            self.expect(route, dict(code="LIMIT_EXCEEDED", retryable=True), 429, 0)
+            self.expect(route, response)
+            method(name, capacity_retry=1, idempotency_key=key)
+            self.assertEqual(self.calls[-1], self.calls[-2])
+            self.assertEqual(self.calls[-1][1]["idempotency_key"], key)
+
+    def test_capacity_retry_budget_and_cancel(self):
+        busy = dict(code="LIMIT_EXCEEDED", retryable=True)
+        event = threading.Event()
+        event.set()
+        for options in [dict(capacity_retry=1), dict(capacity_retry=10, timeout=1),
+                        dict(capacity_retry=10, retry_cancel=event)]:
+            self.expect("POST /sandboxes", busy, 429, 3)
+            with self.assertRaises(CapacityError) as e:
+                Sandbox.create("alpine", **options)
+            self.assertEqual(e.exception.retry_after, 3)
+        for data in [dict(busy, retryable=False), dict(busy, retryable="true"), dict(busy, code="PLAN_QUOTA"),
+                     dict(code="LIMIT_EXCEEDED", message="quota")]:
+            self.expect("POST /sandboxes/from-vm", data, 429, 0)
+            with self.assertRaises(RateLimitError) as rate:
+                Sandbox.create_from_vm("Dev", capacity_retry=2)
+            self.assertFalse(rate.exception.retryable)
+        with self.assertRaisesRegex(SandboxError, "capacity_retry"):
+            Sandbox.create_from_vm("Dev", capacity_retry=-1)
+        os.environ.update(VMPAL_V1_API_URL="", VMPAL_API_KEY="")
+        with self.assertRaisesRegex(SandboxError, "Settings"):
+            Sandbox.create("alpine", capacity_retry=1)
+        self.assertEqual(len(self.calls), 7)
+
+    def test_lazy_search_all_and_exact_names(self):
+        def page(items, cursor=None):
+            self.expect("GET /sandboxes/search", {"sandboxes": items, "total": len(items),
+                                                "total_relation": "eq", "next_cursor": cursor})
+
+        a = {"id": "a", "name": "CI & Test", "status": "running"}
+        b = {"id": "vm_b", "name": a["name"], "class": "vm", "state": "ready"}
+        for prefix in ("", "/v1/sandbox"):
+            self.use(prefix)
+            labels = {"job": "build"}
+            count = len(self.calls)
+            page([a], "C+/=")
+            rows = Sandbox.search_all(status="ready", labels=labels, limit=1, cursor="start")
+            self.assertEqual(len(self.calls), count)
+            labels["job"] = "changed"
+            os.environ["VMPAL_API_KEY"] = "different"
+            self.assertEqual(next(rows)["id"], "a")
+            self.assertEqual(len(self.calls), count + 1)
+            self.assertEqual(self.calls[-1][2]["cursor"], ["start"])
+            page([b])
+            self.assertEqual([row["id"] for row in rows], ["vm_b"])
+            self.assertEqual(self.calls[-1][2]["cursor"], ["C+/="])
+            self.assertEqual(json.loads(self.calls[-1][2]["labels"][0]), {"job": "build"})
+            self.use(prefix)
+            page([a, {**a, "id": "gone", "status": "deleting"}], "next")
+            page([b, {**a, "id": "other", "name": "ci & test"}])
+            self.assertEqual([row["id"] for row in Sandbox.find_by_name(a["name"])], ["a", "vm_b"])
+            self.assertEqual(self.calls[-1][2]["name"], [a["name"]])
+            page([])
+            self.assertEqual(Sandbox.find_by_name("missing"), [])
+            page([], "loop")
+            with self.assertRaisesRegex(SandboxError, "cursor"):
+                list(Sandbox.search_all(cursor="loop"))
+            with self.assertRaisesRegex(SandboxError, "blank"):
+                Sandbox.find_by_name(" ")
 
     def test_create_and_manage_persistent_sandbox(self):
         for prefix in ("", "/v1/sandbox"):
@@ -250,6 +373,55 @@ class LifecycleTests(unittest.TestCase):
             self.expect("GET /images", {"images": [], "next_cursor": token})
         with self.assertRaisesRegex(SandboxError, "repeated"):
             Sandbox.list_images()
+
+    def test_discovery_and_deferred_start(self):
+        for prefix in ("", "/v1/sandbox"):
+            with self.subTest(prefix=prefix):
+                self.use(prefix)
+                starting = {"id": "a", "status": "booting"}
+                ready = {"id": "a", "status": "running"}
+                vm = {"id": "vm_b", "state": "ready", "class": "vm"}
+                self.expect("POST /sandboxes", starting, 202)
+                box = Sandbox.create("alpine", wait=False)
+                self.assertNotIn("wait", self.calls[-1][1])
+                self.expect("GET /sandboxes/a", starting)
+                self.expect("GET /sandboxes/a", ready)
+                self.assertEqual(box.wait()["state"], "ready")
+                self.assertEqual(self.calls[-1][2]["wait"], ["running"])
+                self.expect("POST /sandboxes/from-vm", dict(vm, state="creating"), 202)
+                clone = Sandbox.create_from_vm("Dev", wait=False)
+                self.expect("GET /sandboxes/vm_b", vm)
+                self.assertEqual(clone.wait()["id"], "vm_b")
+                self.expect("GET /sandboxes/batch-wait", {"sandboxes": [vm, starting]})
+                batch = Sandbox.batch_wait(["a", "missing", "vm_b"], timeout=2)
+                self.assertEqual([s["state"] for s in batch], ["creating", "ready"])
+                self.assertEqual(self.calls[-1][2], {"ids": ["a,missing,vm_b"], "wait": ["running"], "timeout_ms": ["2000"]})
+                self.expect("GET /sandboxes/search", {"sandboxes": [ready], "total": 3, "total_relation": "eq", "next_cursor": "b"})
+                page = Sandbox.search("ci", labels={"job": "a&b"}, persistent=False, classes="linux",
+                                      status=["ready", "creating"], sort="name", order="asc", limit=1, cursor="a")
+                self.assertEqual((page.total, page.next_cursor, page.sandboxes[0]["state"]), (3, "b", "ready"))
+                query = self.calls[-1][2]
+                self.assertEqual(query["status"], ["running,queued,pending,assigned,booting"])
+                self.assertEqual(json.loads(query["labels"][0]), {"job": "a&b"})
+                self.assertEqual((query["persistent"], query["cursor"], query["class"]), (["false"], ["a"], ["linux"]))
+                self.expect("GET /sandboxes/a", {"id": "a", "status": "failed", "error": "boot failed"})
+                with self.assertRaisesRegex(SandboxError, "boot failed"):
+                    box.wait()
+                self.expect("GET /sandboxes/a", {"id": "x", "status": "running"})
+                with self.assertRaisesRegex(SandboxError, "different"):
+                    box.wait()
+
+    def test_invalid_queries_do_not_send_requests(self):
+        for ids in ([], ["a", "a"], ["x,y"], ["../z"], [str(i) for i in range(201)]):
+            with self.assertRaises(SandboxError):
+                Sandbox.batch_wait(ids)
+        with self.assertRaises(SandboxError):
+            Sandbox.batch_wait(["a"], timeout=61)
+        with self.assertRaises(SandboxError):
+            Sandbox.search(status="unknown")
+        with self.assertRaises(SandboxError):
+            Sandbox.search(limit=201)
+        self.assertFalse(self.calls)
 
 
 if __name__ == "__main__":

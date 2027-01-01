@@ -19,9 +19,9 @@ class FileTests(unittest.TestCase):
         self.server = Server(resources.enter_context(scratch()), self.handle, key="fake-files-client")
         resources.callback(self.server.stop)
         url = self.server.asked()[1]["url"].removesuffix("/v1")
-        self.client = Client("", (url + "/v1/sandbox", self.server.key, True))
+        self.client = Client("", (url + "/v1/sandbox", self.server.key))
         self.files = Sandbox("box", _bound=self.client).files
-        self.local = Sandbox("box", _bound=Client("", (url, self.server.key, True))).files
+        self.local = Sandbox("box", _bound=Client("", (url, self.server.key))).files
         self.calls = []
         self.disconnected = threading.Event()
         self.binary = b"\x00\xff\r\n--test-here\r\n"

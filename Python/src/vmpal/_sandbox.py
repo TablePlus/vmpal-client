@@ -1,28 +1,38 @@
 from __future__ import annotations
 
 import http.client
-import math
 import os
 import posixpath
+import re
 import socket
 import tempfile
 import threading
 import time
 import uuid
 import weakref
+from contextlib import closing
 from dataclasses import InitVar, dataclass, field
+from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
+from types import MethodType
+from typing import Any, Callable, Concatenate, Generic, Iterable, Mapping, Optional, ParamSpec, Sequence, TypeVar, Union
 from urllib.parse import quote
 
-from . import _archive, _fleet
-from ._client import CHUNK, Client, SandboxError
+from . import _archive, _build, _fleet
+from ._build import BuildResult
+from ._matrix import MatrixResult, MatrixTarget, run_matrix
+from ._client import CHUNK, Client, SandboxError, Transfer
 from ._code import CodeMixin
+from ._computer import Computer
+from ._linux_desktop import DesktopStatus, desktop_action
 from ._files import ExtendedFiles
 from ._git import Git
-from ._lifecycle import LifecycleMixin, VolumeMount, create_fields, deadline as lifecycle_deadline
+from ._lifecycle import LifecycleMixin, StorageOperations, VolumeMount, create_fields, deadline as lifecycle_deadline
 from ._preview import Ports, SystemMetrics, get_metrics
-from ._pty import PTYMixin
+from ._policy import ProjectOperations
+from ._browser import BrowserMixin
+from ._process import Processes, Terminals
+from ._discovery import DiscoveryMixin, DiscoveryOperations
 
 # Under the 30 to 100 s that proxies and MCP clients give an answer.
 WAIT = 25
@@ -211,51 +221,6 @@ class Command:
         return self.wait()
 
 
-class Computer:
-    """Control a VM clone's desktop. Coordinates are pixels in the screenshot."""
-
-    def __init__(self, sandbox_id: str, *, _client: Optional[Client] = None):
-        self._client = _client or Client.current()
-        self._path = "/sandboxes/" + _fleet.segment(sandbox_id) + "/computer" if sandbox_id.startswith("vm_") else None
-
-    def _call(self, action: str, **fields: Any) -> Any:
-        if not self._path:
-            raise SandboxError("Computer Use requires a VM clone. Use Sandbox.create_from_vm().")
-        # An input event can have taken effect even when its response was lost.
-        result = self._client.call("POST", self._path, body={"action": action, **fields}, raw=action == "screenshot")
-        if action not in ("screenshot", "tree") and (not isinstance(result, dict) or result.get("ok") is not True):
-            raise SandboxError("VMPal could not apply the input.")
-        return result
-
-    def screenshot(self) -> bytes:
-        """Return a PNG of the guest's display."""
-        data = self._call("screenshot")
-        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-            raise SandboxError("VMPal did not return a PNG screenshot.")
-        return data
-
-    def tree(self) -> dict[str, Any]:
-        """Read the guest accessibility tree, where supported by VMPal Tools."""
-        return self._call("tree")
-
-    def click(self, x: int, y: int) -> None:
-        self._call("click", x=x, y=y)
-
-    def move(self, x: int, y: int) -> None:
-        self._call("move", x=x, y=y)
-
-    def scroll(self, x: int, y: int, delta_x: int, delta_y: int) -> None:
-        """Scroll at (x, y) in wheel notches. Positive values scroll right and down."""
-        self._call("scroll", x=x, y=y, deltaX=delta_x, deltaY=delta_y)
-
-    def type(self, text: str) -> None:
-        self._call("type", text=text)
-
-    def press(self, key: str) -> None:
-        """Press a key or chord, such as Enter or Ctrl+C."""
-        self._call("press", key=key)
-
-
 class Files(ExtendedFiles):
     """A sandbox's files. Its paths are absolute, or relative to /workspace."""
 
@@ -285,9 +250,15 @@ class Files(ExtendedFiles):
         else:
             self._client.upload(self._path + "/file", {"path": path}, write)
 
-    def upload(self, source: PathLike, destination: str = "/workspace") -> None:
+    def upload(self, source: PathLike, destination: str = "/workspace", *,
+               on_progress: Callable[[int], None] | None = None, cancel: Callable[[], bool] | None = None) -> None:
         """Copy a directory's contents or one file. A file keeps its name in /workspace
-        or a destination ending in /. Other destinations rename the file. Links stay links."""
+        or a destination ending in /. Other destinations rename the file. Links stay links.
+
+        on_progress receives cumulative bytes sent, including tar data on archive routes.
+        Return true from cancel to raise concurrent.futures.CancelledError between chunks.
+        """
+        transfer = Transfer(on_progress, cancel)
         item = Path(source)
         if not item.exists():
             raise FileNotFoundError(f"There's nothing at {item} on this computer.")
@@ -301,13 +272,19 @@ class Files(ExtendedFiles):
                 raise ValueError("destination names a file, or a folder with / at its end.")
             item = item.resolve()
         if self._toolbox:
-            _fleet.upload(self._client, self._toolbox, item, folder, name)
+            _fleet.upload(self._client, self._toolbox, item, folder, name, transfer)
         else:
-            self._client.upload(self._path + "/archive", {"path": folder}, lambda send: _archive.pack(item, name, send))
+            self._client.upload(self._path + "/archive", {"path": folder}, lambda send: _archive.pack(item, name, send),
+                                transfer=transfer)
 
-    def download(self, source: str, destination: PathLike) -> None:
-        """Copies out to this computer: a folder's contents into a folder, a file as a file. Files of the same names are
-        replaced, and nothing else is removed. Links stay links."""
+    def download(self, source: str, destination: PathLike, *, on_progress: Callable[[int], None] | None = None,
+                 cancel: Callable[[], bool] | None = None) -> None:
+        """Copy one file or merge a directory's contents, replacing only matching files.
+
+        on_progress receives cumulative bytes received, including tar data on archive routes.
+        Return true from cancel to raise concurrent.futures.CancelledError before the merge.
+        """
+        transfer = Transfer(on_progress, cancel)
         target = Path(destination)
         parent = target.absolute().parent
         parent.mkdir(parents=True, exist_ok=True)
@@ -315,59 +292,69 @@ class Files(ExtendedFiles):
         with tempfile.TemporaryDirectory(prefix=".vmpal-copy-", dir=parent, ignore_cleanup_errors=True) as staging:
             folder = Path(staging)
             if self._toolbox:
-                _fleet.download(self._client, self._toolbox, source, folder)
+                _fleet.download(self._client, self._toolbox, source, folder, transfer)
             else:
-                _archive.unpack(self._client.download(self._path + "/archive", {"path": source}), folder)
+                with closing(self._client.download(self._path + "/archive", {"path": source}, transfer=transfer)) as chunks:
+                    _archive.unpack(chunks, folder)
             items = list(folder.iterdir())
             if len(items) != 1:
                 raise SandboxError(f"The sandbox's archive of {source} wasn't one item. Nothing was copied.")
+            transfer.check()
             _archive.merge(items[0], parent / target.name if target.name else target.absolute())
 
 
-@dataclass
-class Sandbox(LifecycleMixin, CodeMixin, PTYMixin):
-    """A disposable sandbox. A with statement deletes it at the block's end.
-    VM clones and Fleet sandboxes use idle limits instead of a program lifetime hold."""
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _Operations(StorageOperations, DiscoveryOperations, ProjectOperations):
+    _client: Client
+    _history: _build.History
+    _sandbox: type[Sandbox]
 
-    id: str
-    _hold: Optional[_Hold] = field(default=None, repr=False)
-    _vm: InitVar[bool] = False
-    _bound: InitVar[Optional[Client]] = None
+    def run_matrix(self, command: Sequence[str], targets: Sequence[MatrixTarget], *,
+                   parallelism: int = 3, timeout: int = 600) -> list[MatrixResult]:
+        """Test fresh sandbox copies in parallel. Results and errors stay in target order."""
+        return run_matrix(self, command, targets, parallelism, timeout)
 
-    def __post_init__(self, _vm: bool, _bound: Optional[Client]) -> None:
-        self._client = _bound or Client.current()
-        # VM clones use the native command and file routes even behind a client key.
-        identifier = _fleet.segment(self.id)
-        toolbox = not _vm and not self.id.startswith("vm_") and self._client.keyed
-        self._toolbox = "/toolbox/" + identifier if toolbox else None
-        self._path = "/sandboxes/" + identifier
-        self.files = Files(self._path, self._toolbox, _client=self._client)
-        self.computer = Computer(self.id, _client=self._client)
-        self.git = Git(self._client, self._toolbox)
-        self.ports = Ports(self._client, self._path, self._toolbox)
+    def build_image(self, dockerfile: str, *, files: Mapping[str, str | bytes] | None = None,
+                    platform: str | None = None, timeout: float = 600, on_log: Callable[[str], None] | None = None,
+                    network: str = "off", fleet_name: str | None = None) -> BuildResult:
+        """Build from explicit files. Set fleet_name to send the archive to a Fleet computer.
 
-    def update_env(self, env: Mapping[str, str] | None = None, *, unset: Sequence[str] = ()) -> None:
-        """Change defaults for future processes. Existing terminals and interpreters stay unchanged.
-
-        Unsetting an override restores the image's value, if present.
+        Dockerfile steps have networking off by default. Set network="internet" to enable it.
+        Use list_builds() for logs after a build error. Build output can contain secrets.
         """
-        if not self._toolbox:
-            raise SandboxError("Environment updates require a Linux image with a Settings or Fleet client key.")
-        self._client.call("POST", self._toolbox + "/env", body=_fleet.env_update(env, unset))
+        return _build.build(self._client, self._history, dockerfile, files, platform, timeout, on_log, network, fleet_name)
 
-    def metrics(self) -> SystemMetrics:
-        """Read current CPU, memory and disk usage for a keyed Linux image."""
-        return get_metrics(self._client, self._toolbox)
+    def create_from_build(self, dockerfile: str, *, files: Mapping[str, str | bytes] | None = None,
+                          platform: str | None = None, build_timeout: float = 600,
+                          on_log: Callable[[str], None] | None = None, build_network: str = "off",
+                          fleet_name: str | None = None,
+                          idempotency_key: str | None = None, **create_options: Any) -> "Sandbox":
+        """Build locally or with fleet_name, then create a sandbox by immutable image ID using the same client.
 
-    @classmethod
-    def create(cls, image: str, *, network: str = "off", name: Optional[str] = None, cpus: Optional[int] = None,
+        build_network and build_timeout affect only the build. The other options go to create().
+        """
+        def build() -> BuildResult:
+            return _build.build(self._client, self._history, dockerfile, files, platform, build_timeout, on_log, build_network, fleet_name)
+
+        return self._create("", build, platform=platform, idempotency_key=idempotency_key, **create_options)
+
+    def list_builds(self, image_id: str = "") -> list[BuildResult]:
+        """Get up to 20 recent attempts from this client, optionally filtered by image ID."""
+        return self._history.list_builds(image_id)
+
+    def clear_builds(self) -> None:
+        """Clear this client's build history. Images and existing sandbox handles are unchanged."""
+        self._history.clear()
+
+    def create(self, image: str, *, network: str = "off", name: Optional[str] = None, cpus: Optional[int] = None,
                memory_mb: Optional[int] = None, disk_gb: Optional[int] = None, platform: Optional[str] = None,
                idle_seconds: Optional[int] = None, lifetime_seconds: Optional[int] = None, keep: bool = False,
                timeout: float = 600, allow_domains: Sequence[str] = (), secrets: Sequence[str] = (),
                persistent: bool = False, wake_on_request: bool = False, on_timeout: Optional[str] = None,
                on_idle_timeout: Optional[str] = None, volumes: Sequence[VolumeMount] = (),
                env: Optional[Mapping[str, str]] = None, labels: Optional[Mapping[str, str]] = None,
-               user: Optional[str] = None) -> "Sandbox":
+               user: Optional[str] = None, wait: bool = True, capacity_retry: float = 0,
+               retry_cancel: threading.Event | None = None, idempotency_key: str | None = None) -> "Sandbox":
         """Makes a sandbox with a container image's files, such as node:22, and waits until it's ready.
 
         network: "off" (none at all) or "internet" (public addresses only, never this computer or its network).
@@ -378,57 +365,111 @@ class Sandbox(LifecycleMixin, CodeMixin, PTYMixin):
         persistent: keep a disk across stop and boot with a Settings or Fleet key.
         wake_on_request: start a persistent sandbox when it receives a request.
         on_timeout and on_idle_timeout: stop, pause or delete. Pause requires an unmounted persistent disk.
-        volumes: one named volume mounted at /mnt/<name> on a local Mac or Linux host.
+        volumes: one named volume mounted at /mnt/<name> on a local host.
+        wait: set False to return once accepted. Call box.wait() before use.
         timeout: seconds to wait. An image's first use downloads it.
+        capacity_retry: seconds to retry a capacity refusal within timeout. Settings or Fleet only.
+        retry_cancel: set this event to stop retrying and return the capacity error.
+        idempotency_key: reuse a key for retries of the same create request (Settings or Fleet).
         """
+        return self._create(image, None, network=network, name=name, cpus=cpus, memory_mb=memory_mb,
+                           disk_gb=disk_gb, platform=platform, idle_seconds=idle_seconds, lifetime_seconds=lifetime_seconds,
+                           keep=keep, timeout=timeout, allow_domains=allow_domains, secrets=secrets, persistent=persistent,
+                           wake_on_request=wake_on_request, on_timeout=on_timeout, on_idle_timeout=on_idle_timeout,
+                           volumes=volumes, env=env, labels=labels, user=user, wait=wait, capacity_retry=capacity_retry,
+                           retry_cancel=retry_cancel, idempotency_key=idempotency_key)
+
+    def _create(self, image: str, build: Callable[[], BuildResult] | None, /, *,
+               network: str = "off", name: Optional[str] = None, cpus: Optional[int] = None,
+               memory_mb: Optional[int] = None, disk_gb: Optional[int] = None, platform: Optional[str] = None,
+               idle_seconds: Optional[int] = None, lifetime_seconds: Optional[int] = None, keep: bool = False,
+               timeout: float = 600, allow_domains: Sequence[str] = (), secrets: Sequence[str] = (),
+               persistent: bool = False, wake_on_request: bool = False, on_timeout: Optional[str] = None,
+               on_idle_timeout: Optional[str] = None, volumes: Sequence[VolumeMount] = (),
+               env: Optional[Mapping[str, str]] = None, labels: Optional[Mapping[str, str]] = None,
+               user: Optional[str] = None, wait: bool = True, capacity_retry: float = 0,
+               retry_cancel: threading.Event | None = None, idempotency_key: str | None = None) -> "Sandbox":
+        client = self._client
+        if idempotency_key is not None:
+            if not client.keyed:
+                raise SandboxError("idempotency_key for an image requires a Settings or Fleet key.")
+            if not isinstance(idempotency_key, str) or not re.fullmatch(r"[!-~]{1,512}", idempotency_key):
+                raise SandboxError("Use 1 to 512 visible ASCII characters without spaces for idempotency_key.")
         options: dict[str, Any] = {
+            "idempotency_key": idempotency_key,
             "image": image, "network": network, "name": name, "cpus": cpus, "memoryMB": memory_mb, "diskGB": disk_gb,
             "platform": platform, "idleSeconds": idle_seconds, "lifetimeSeconds": lifetime_seconds, "hold": not keep,
         }
         body = {key: value for key, value in options.items() if value is not None}
         deadline = lifecycle_deadline(timeout)
-        client = Client.current()
+        client.validate_retry(capacity_retry, retry_cancel)
         policy = _fleet.policy(client, allow_domains, secrets, network)
         extra = create_fields(client, persistent=persistent, volumes=volumes, wake_on_request=wake_on_request,
                               on_timeout=on_timeout, on_idle_timeout=on_idle_timeout, env=env, labels=labels, user=user)
+        result = None
+        if build is not None:
+            # Bind and validate create options before running any Dockerfile steps.
+            if network not in ("off", "internet"):
+                raise SandboxError('network must be "off" or "internet".')
+            if name is not None and not isinstance(name, str):
+                raise SandboxError("name must be a string.")
+            if not isinstance(keep, bool) or not isinstance(wait, bool):
+                raise SandboxError("keep and wait must be booleans.")
+            for key, value in (("cpus", cpus), ("memory_mb", memory_mb), ("disk_gb", disk_gb),
+                               ("idle_seconds", idle_seconds), ("lifetime_seconds", lifetime_seconds)):
+                if value is not None and (type(value) is not int or value < 0):
+                    raise SandboxError(f"{key} must be a nonnegative integer.")
+            result = build()
+            body["image"] = result.image_id
+            deadline = lifecycle_deadline(timeout)  # The build has its own deadline.
         if client.keyed:
-            answer = _fleet.create(client, body, timeout, policy, extra)
+            answer = _fleet.create(client, body, timeout, policy, extra, deadline, capacity_retry, retry_cancel)
         else:
             answer = client.call("POST", "/sandboxes", body=body)
-        return cls._wait_ready(client, answer, deadline, timeout, keep=keep)
+        box = self._wait_ready(answer, deadline, timeout, keep=keep, wait=wait)
+        if result is not None:
+            box._build_log = result.logs
+        return box
 
-    @classmethod
-    def create_from_vm(cls, vm: str, *, source_location: Optional[str] = None, location: Optional[str] = None,
+    def create_from_vm(self, vm: str, *, source_location: Optional[str] = None, location: Optional[str] = None,
                        computer: Optional[str] = None, timeout: float = 600, allow_domains: Sequence[str] = (),
-                       secrets: Sequence[str] = ()) -> "Sandbox":
+                       secrets: Sequence[str] = (), wait: bool = True, capacity_retry: float = 0,
+                       retry_cancel: threading.Event | None = None, idempotency_key: str | None = None) -> "Sandbox":
         """Clone a VM by name, ID or absolute .vmpal path and wait for it to start.
 
+        With wait=False, call box.wait() before using the clone.
         source_location and location are the source and destination folders on the host.
         computer selects a Fleet computer. Set VMPAL_V1_API_URL and VMPAL_API_KEY together
-        for a local client or Fleet. Clones start offline by default. With a client key,
+        for a local client or Fleet. Clones start offline by default. On a Mac host with a client key,
         allow_domains enables HTTP(S) access to listed domains and secrets names the host
         credentials to use. Delete the clone when done or let its idle limit expire.
+        idempotency_key: reuse a hyphenated UUID for retries of the same clone request.
+        capacity_retry: seconds to retry after capacity refusals with a Settings or Fleet key.
+        retry_cancel: set this event to stop retrying and return the capacity error.
         """
         if not isinstance(vm, str) or not vm.strip():
             raise SandboxError("Specify a VM name, ID or .vmpal path.")
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise SandboxError("timeout must be positive.")
-        client = Client.current()
+        deadline = lifecycle_deadline(timeout)
+        if idempotency_key is not None and (not isinstance(idempotency_key, str) or not re.fullmatch(
+                r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", idempotency_key)):
+            raise SandboxError("Use a hyphenated UUID for a VM clone idempotency_key.")
+        client = self._client
         options = {"vm": vm, "sourceLocation": source_location, "location": location, "computer": computer,
-                   "idempotency_key": str(uuid.uuid4()), **_fleet.policy(client, allow_domains, secrets)}
+                   "idempotency_key": idempotency_key or str(uuid.uuid4()), **_fleet.policy(client, allow_domains, secrets)}
         body = {key: value for key, value in options.items() if value is not None}
-        deadline = time.monotonic() + timeout
-        answer = client.call("POST", "/sandboxes/from-vm", body=body, timeout=min(timeout, 60), again=True)
-        return cls._wait_ready(client, answer, deadline, timeout, keep=True, vm=True)
+        answer = client.submit_create("/sandboxes/from-vm", body, deadline, capacity_retry, retry_cancel)
+        return self._wait_ready(answer, deadline, timeout, keep=True, vm=True, wait=wait)
 
-    @classmethod
-    def _wait_ready(cls, client: Client, answer: dict[str, Any], deadline: float, timeout: float, *,
-                    keep: bool, vm: bool = False) -> "Sandbox":
-        box = cls(answer["id"], _vm=vm, _bound=client)
+    def _wait_ready(self, answer: dict[str, Any], deadline: float, timeout: float, *,
+                    keep: bool, wait: bool, vm: bool = False) -> "Sandbox":
+        client = self._client
+        box = self._sandbox(answer["id"], _vm=vm, _bound=self)
         try:
             if not box._toolbox and not keep:
                 box._hold = _Hold(box._path + "/hold", client)
                 box._hold.start()
+            if not wait and answer["state"] == "creating":
+                return box
             while answer["state"] == "creating":
                 left = deadline - time.monotonic()
                 if left <= 0:
@@ -447,6 +488,137 @@ class Sandbox(LifecycleMixin, CodeMixin, PTYMixin):
             raise
         return box
 
+    def connect(self, sandbox: str) -> "Sandbox":
+        """A sandbox made elsewhere or with keep, by its id or name. It isn't tied to this program."""
+        client = self._client
+        if client.keyed:
+            return self._sandbox(_fleet.connect(client, sandbox), _bound=self)
+        return self._sandbox(client.call("GET", "/sandboxes/" + quote(sandbox, safe=""), again=True)["id"], _bound=self)
+
+    def list(self) -> "list[dict[str, Any]]":
+        """Sandboxes visible to this client, as info gives each."""
+        client = self._client
+        if client.keyed:
+            return list(_fleet.sandboxes(client))
+        return client.call("GET", "/sandboxes", again=True)
+
+
+class SandboxClient(_Operations):
+    """Bind all operations to one endpoint, including those run by worker threads.
+
+    Use url and api_key for Settings or Fleet, socket for a native engine, or
+    no arguments to capture the current environment. Build history is private
+    to this client.
+    """
+
+    __slots__ = ()
+
+    def __init__(self, *, url: str | None = None, api_key: str | None = None, socket: PathLike | None = None):
+        super().__init__(Client.bind(url, api_key, socket), _build.History(), Sandbox)
+
+
+_default_history = _build.History()
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+class _Shortcut(Generic[_P, _R]):
+    """Share a client's typed API with Sandbox. Only class calls read the environment."""
+
+    def __init__(self, method: Callable[Concatenate[_Operations, _P], _R]):
+        @wraps(method)
+        def invoke(target: Sandbox | type[Sandbox], *args: _P.args, **kwargs: _P.kwargs) -> _R:
+            origin = _Operations(Client.current(), _default_history, target) if isinstance(target, type) else target._origin
+            return method(origin, *args, **kwargs)
+
+        self._invoke = invoke
+
+    def __get__(self, box: Sandbox | None, owner: type[Sandbox]) -> Callable[_P, _R]:
+        return MethodType(self._invoke, owner if box is None else box)
+
+
+@dataclass
+class Sandbox(LifecycleMixin, CodeMixin, BrowserMixin, DiscoveryMixin):
+    """A disposable sandbox. A with statement deletes it at the block's end.
+    VM clones and Fleet sandboxes use idle limits instead of a program lifetime hold."""
+
+    id: str
+    _hold: Optional[_Hold] = field(default=None, repr=False)
+    _vm: InitVar[bool] = False
+    _bound: InitVar[Client | _Operations | None] = None
+
+    def __post_init__(self, _vm: bool, _bound: Client | _Operations | None) -> None:
+        self._origin = (_bound if isinstance(_bound, _Operations)
+                        else _Operations(_bound or Client.current(), _default_history, type(self)))
+        self._client = self._origin._client
+        self._build_log = ""
+        # VM clones use the native command and file routes even behind a client key.
+        identifier = _fleet.segment(self.id)
+        toolbox = not _vm and not self.id.startswith("vm_") and self._client.keyed
+        self._toolbox = "/toolbox/" + identifier if toolbox else None
+        self._path = "/sandboxes/" + identifier
+        self.files = Files(self._path, self._toolbox, _client=self._client)
+        self.computer = Computer(self.id, _client=self._client)
+        self.git = Git(self._client, self._toolbox)
+        self.ports = Ports(self._client, self._path, self._toolbox)
+        self.process = Processes(self._client, self._toolbox)
+        self.pty = Terminals(self._client, self._toolbox)
+
+    def start_desktop(self) -> DesktopStatus:
+        """Start or reuse an X display. The image needs Xvfb, xdotool and scrot."""
+        return desktop_action(self._client, self._path, "startDesktop")
+
+    def desktop_status(self) -> DesktopStatus:
+        """Inspect the Linux display without starting it."""
+        return desktop_action(self._client, self._path, "desktopStatus")
+
+    def stop_desktop(self) -> DesktopStatus:
+        """Stop the Linux display and disconnect its graphical applications."""
+        return desktop_action(self._client, self._path, "stopDesktop")
+
+    create = _Shortcut(_Operations.create)
+    run_matrix = _Shortcut(_Operations.run_matrix)
+    create_from_vm = _Shortcut(_Operations.create_from_vm)
+    create_from_build = _Shortcut(_Operations.create_from_build)
+    build_image = _Shortcut(_Operations.build_image)
+    list_builds = _Shortcut(_Operations.list_builds)
+    clear_builds = _Shortcut(_Operations.clear_builds)
+    connect = _Shortcut(_Operations.connect)
+    list = _Shortcut(_Operations.list)
+    search = _Shortcut(_Operations.search)
+    search_all = _Shortcut(_Operations.search_all)
+    find_by_name = _Shortcut(_Operations.find_by_name)
+    batch_wait = _Shortcut(_Operations.batch_wait)
+    list_images = _Shortcut(_Operations.list_images)
+    get_image = _Shortcut(_Operations.get_image)
+    delete_image = _Shortcut(_Operations.delete_image)
+    create_volume = _Shortcut(_Operations.create_volume)
+    list_volumes = _Shortcut(_Operations.list_volumes)
+    get_volume = _Shortcut(_Operations.get_volume)
+    delete_volume = _Shortcut(_Operations.delete_volume)
+    current_api_key = _Shortcut(_Operations.current_api_key)
+    list_project_secrets = _Shortcut(_Operations.list_project_secrets)
+    get_project_secret = _Shortcut(_Operations.get_project_secret)
+    set_project_secret = _Shortcut(_Operations.set_project_secret)
+    delete_project_secret = _Shortcut(_Operations.delete_project_secret)
+
+    def update_env(self, env: Mapping[str, str] | None = None, *, unset: Sequence[str] = ()) -> None:
+        """Change defaults for future processes. Existing terminals and interpreters stay unchanged.
+
+        Unsetting an override restores the image's value, if present.
+        """
+        if not self._toolbox:
+            raise SandboxError("Environment updates require a Linux image with a Settings or Fleet client key.")
+        self._client.call("POST", self._toolbox + "/env", body=_fleet.env_update(env, unset))
+
+    def metrics(self) -> SystemMetrics:
+        """Read current CPU, memory and disk usage for a keyed Linux image."""
+        return get_metrics(self._client, self._toolbox)
+
+    def build_logs(self) -> str:
+        """Return this handle's build output, or an empty string for unrelated handles."""
+        return self._build_log
+
     def _cleanup_startup(self, error: BaseException) -> None:
         try:
             self.delete()
@@ -457,7 +629,7 @@ class Sandbox(LifecycleMixin, CodeMixin, PTYMixin):
         """Copy a persistent disk without memory. A stopped or paused source yields a stopped child."""
         until = lifecycle_deadline(timeout)
         reply = self._fork_request(name, timeout)
-        child = type(self)(reply["id"], _bound=self._client)
+        child = type(self)(reply["id"], _bound=self._origin)
         try:
             if reply.get("status") not in ("running", "stopped"):
                 child._wait_for("ready", until)
@@ -465,22 +637,6 @@ class Sandbox(LifecycleMixin, CodeMixin, PTYMixin):
             child._cleanup_startup(error)
             raise
         return child
-
-    @classmethod
-    def connect(cls, sandbox: str) -> "Sandbox":
-        """A sandbox made elsewhere or with keep, by its id or name. It isn't tied to this program."""
-        client = Client.current()
-        if client.keyed:
-            return cls(_fleet.connect(client, sandbox), _bound=client)
-        return cls(client.call("GET", "/sandboxes/" + quote(sandbox, safe=""), again=True)["id"], _bound=client)
-
-    @staticmethod
-    def list() -> "list[dict[str, Any]]":
-        """Sandboxes visible to this client, as info gives each."""
-        client = Client.current()
-        if client.keyed:
-            return list(_fleet.sandboxes(client))
-        return client.call("GET", "/sandboxes", again=True)
 
     def info(self) -> dict[str, Any]:
         answer = self._client.call("GET", self._path, again=True)

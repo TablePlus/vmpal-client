@@ -21,6 +21,7 @@ type networkPolicy struct {
 }
 
 var variableName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+var imageKey = regexp.MustCompile(`^[!-~]{1,512}$`)
 
 func (c *Client) policy(network string, domains, secrets []string) (*networkPolicy, error) {
 	if network != "" && network != "off" && network != "internet" {
@@ -52,6 +53,9 @@ func (c *Client) policy(network string, domains, secrets []string) (*networkPoli
 }
 
 func (c *Client) createImage(ctx context.Context, image string, o CreateOptions, policy *networkPolicy) (*Sandbox, error) {
+	if o.IdempotencyKey == "" {
+		o.IdempotencyKey = rand.Text()
+	}
 	if o.Timeout <= 0 {
 		o.Timeout = 10 * time.Minute
 	}
@@ -83,13 +87,13 @@ func (c *Client) createImage(ctx context.Context, image string, o CreateOptions,
 		Network        *networkPolicy    `json:"network_policy,omitempty"`
 		Secrets        []string          `json:"secrets,omitempty"`
 	}{
-		Image: image, Name: o.Name, Timeout: int64(math.Ceil(o.Timeout.Seconds())), IdempotencyKey: rand.Text(),
+		Image: image, Name: o.Name, Timeout: int64(math.Ceil(o.Timeout.Seconds())), IdempotencyKey: o.IdempotencyKey,
 		CPU: float64(o.CPUs) / 2, Arch: strings.TrimPrefix(o.Platform, "linux/"), Memory: o.MemoryMB, Disk: int64(o.DiskGB) * 1024,
 		Lifecycle:  o.lifecyclePolicy(),
 		Persistent: o.Persistent, Volumes: o.Volumes, Env: o.Env, Labels: o.Labels, User: o.User,
 		Network: policy, Secrets: o.Secrets,
 	}
-	return c.create(ctx, "/sandboxes", body, o.Timeout, false, true)
+	return c.create(ctx, "/sandboxes", body, o.Timeout, o.CapacityRetry, false, true, o.NoWait)
 }
 
 func (c *Client) fetchInfo(ctx context.Context, method, path string, q url.Values, body any, retry bool) (*Info, error) {
@@ -105,16 +109,17 @@ func (c *Client) fetchInfo(ctx context.Context, method, path string, q url.Value
 // image is an object and resources use cores and MiB.
 func decodeInfo(data json.RawMessage) (Info, error) {
 	var raw struct {
-		ID, Name, Class, State, Status, Error, User string
-		Persistent                                  bool
-		Labels                                      map[string]string
-		Image                                       json.RawMessage
-		ImageRef                                    string `json:"image_ref"`
-		Created                                     string `json:"created_at"`
-		CPU                                         float64
-		Memory                                      int `json:"memory_mib"`
-		Disk                                        int `json:"disk_mib"`
-		Lifecycle                                   struct {
+		ID, Name, Class, State, Status, Error string
+		User                                  json.RawMessage
+		Persistent                            bool
+		Labels                                map[string]string
+		Image                                 json.RawMessage
+		ImageRef                              string `json:"image_ref"`
+		Created                               string `json:"created_at"`
+		CPU                                   float64
+		Memory                                int `json:"memory_mib"`
+		Disk                                  int `json:"disk_mib"`
+		Lifecycle                             struct {
 			Wake          bool   `json:"wake_on_request"`
 			OnTimeout     string `json:"on_timeout"`
 			OnIdleTimeout string `json:"on_idle_timeout"`
@@ -126,14 +131,39 @@ func decodeInfo(data json.RawMessage) (Info, error) {
 		return Info{}, err
 	}
 	if raw.State != "" || raw.Status == "" {
-		var native Info
-		err := json.Unmarshal(data, &native)
-		return native, err
+		// Native engines report a numeric user object. Shield the public
+		// string field from the second decode and preserve the UID:GID.
+		var native struct {
+			Info
+			User json.RawMessage `json:"user"`
+		}
+		if err := json.Unmarshal(data, &native); err != nil {
+			return Info{}, err
+		}
+		if len(native.User) > 0 && native.User[0] == '{' {
+			var ids struct{ UID, GID *uint32 }
+			if err := json.Unmarshal(native.User, &ids); err != nil {
+				return Info{}, err
+			}
+			if ids.UID != nil && ids.GID != nil {
+				native.Info.User = fmt.Sprintf("%d:%d", *ids.UID, *ids.GID)
+			}
+		} else if len(native.User) > 0 {
+			if err := json.Unmarshal(native.User, &native.Info.User); err != nil {
+				return Info{}, err
+			}
+		}
+		return native.Info, nil
 	}
-	info := Info{ID: raw.ID, Name: raw.Name, Class: raw.Class, Image: raw.ImageRef, Created: raw.Created, Error: raw.Error,
+	info := Info{ID: raw.ID, Status: raw.Status, Name: raw.Name, Class: raw.Class, Image: raw.ImageRef, Created: raw.Created, Error: raw.Error,
 		CPUs: int(raw.CPU * 2), MemoryMB: raw.Memory, DiskGB: raw.Disk / 1024, Network: "unknown",
 		IdleSeconds: raw.Lifecycle.Idle, LifetimeSeconds: raw.Lifecycle.Timeout,
-		Persistent: raw.Persistent, WakeOnRequest: raw.Lifecycle.Wake, OnTimeout: raw.Lifecycle.OnTimeout, OnIdleTimeout: raw.Lifecycle.OnIdleTimeout, Labels: raw.Labels, User: raw.User}
+		Persistent: raw.Persistent, WakeOnRequest: raw.Lifecycle.Wake, OnTimeout: raw.Lifecycle.OnTimeout, OnIdleTimeout: raw.Lifecycle.OnIdleTimeout, Labels: raw.Labels}
+	if len(raw.User) > 0 {
+		if err := json.Unmarshal(raw.User, &info.User); err != nil {
+			return Info{}, err
+		}
+	}
 	if info.Image == "" && len(raw.Image) > 0 {
 		var image struct{ Name, ID string }
 		if err := json.Unmarshal(raw.Image, &image); err != nil {

@@ -190,7 +190,7 @@ def commands(language):
         program("delete", box=box)
         check(all(each["id"] != box for each in program("list")), f"{language}: deleted, twice without an error")
         failed = program.fails("exec", box=box, command="true")
-        check(failed and failed.kind == "SandboxError" and failed.status == 404, f"{language}: a command in one that's gone", failed)
+        check(failed and failed.kind == "NotFoundError" and failed.status == 404, f"{language}: a command in one that's gone", failed)
         failed = program.fails("create", image="alpine:no-such-tag-here")
         check(failed and failed.kind == "SandboxError" and len(str(failed)) > 20, f"{language}: an image that isn't there", failed)
         failed = program.fails("create", image=IMAGE, options={"cpus": 9999})
@@ -464,11 +464,18 @@ def another_start(language):
             failed = program.fails("list")
             check(failed and failed.status == 404 and "update VMPal" in str(failed), f"{language}: a VMPal without the API", failed)
         address = f"http://127.0.0.1:{second.web.server_address[1]}/v1"
-        with Program(language, VMPAL_SANDBOX_URL=address, VMPAL_SANDBOX_KEY="four", VMPAL_SANDBOX_SOCKET="/none") as program:
-            check(program("list")[0]["id"] == "Bearer four", f"{language}: an address and key of its own")
-        with Program(language, VMPAL_SANDBOX_URL=address, VMPAL_SANDBOX_SOCKET=second.path) as program:
+        previous = second.requests.copy()
+        for retired in ({"VMPAL_SANDBOX_URL": address, "VMPAL_SANDBOX_KEY": "four"},
+                        {"VMPAL_SANDBOX_URL": address}, {"VMPAL_SANDBOX_KEY": "four"}):
+            with Program(language, VMPAL_SANDBOX_SOCKET=second.path, **retired) as program:
+                failed = program.fails("list")
+                check(failed and "VMPAL_V1_API_URL" in str(failed) and second.requests == previous,
+                      f"{language}: retired VMPal variables fail before discovery", failed)
+        with Program(language, VMPAL_SANDBOX_SOCKET=second.path, DAYTONA_V2_API_URL=address,
+                     DAYTONA_API_KEY="unrelated") as program:
             failed = program.fails("list")
-            check(failed and "VMPAL_SANDBOX_KEY" in str(failed), f"{language}: an address without its key", failed)
+            check(failed and failed.status == 404 and second.requests == previous + ["discovery"],
+                  f"{language}: Daytona settings do not change the local target", failed)
         second.stop()
 
 
@@ -495,9 +502,9 @@ def invalid_endpoints(language):
                                   ("missing host", "http:///v1"), ("port", "http://127.0.0.1:bad/v1"),
                                   ("credentials", url.replace("://", "://user:password@")), ("bad escape", url + "%zz"),
                                   ("query", url + "?token=private"), ("fragment", url + "#private")):
-                with Program(language, VMPAL_SANDBOX_SOCKET=server.path, VMPAL_SANDBOX_URL=invalid, VMPAL_SANDBOX_KEY=key) as program:
+                with Program(language, VMPAL_SANDBOX_SOCKET=server.path, VMPAL_V1_API_URL=invalid, VMPAL_API_KEY=key) as program:
                     failed = program.fails("list")
-                    check(failed and failed.kind == "SandboxError" and "VMPAL_SANDBOX_URL" in str(failed) and not requests,
+                    check(failed and failed.kind == "SandboxError" and "VMPAL_V1_API_URL" in str(failed) and not requests,
                           f"{language}: rejects invalid endpoint ({name}) before connecting", failed)
             for field, value in (("url", url + "/unexpected"), ("api", 2), ("key", "")):
                 server.asked = lambda: (200, {**found, field: value})
@@ -556,21 +563,20 @@ def client_sandbox(language, local=False):
         try:
             url = server.asked()[1]["url"].removesuffix("/v1") + prefix
             client = {"VMPAL_V1_API_URL": url + "/", "VMPAL_API_KEY": server.key}
-            daytona = {"DAYTONA_V2_API_URL": url, "DAYTONA_API_KEY": server.key}
-            vmpal = {"VMPAL_SANDBOX_URL": url + "/", "VMPAL_SANDBOX_KEY": server.key}
+            unrelated = {"DAYTONA_V2_API_URL": "https://wrong.invalid", "DAYTONA_API_KEY": "unused"}
+            retired = {"VMPAL_SANDBOX_URL": "https://wrong.invalid", "VMPAL_SANDBOX_KEY": "unused"}
             for invalid in ({"VMPAL_V1_API_URL": url}, {"VMPAL_API_KEY": server.key}, {**client, "VMPAL_API_KEY": " "},
-                            {**client, **daytona}, {**client, **vmpal}, {"VMPAL_V1_API_URL": url, "DAYTONA_API_KEY": server.key},
-                            {**client, "VMPAL_V1_API_URL": url + "?private"}, {"DAYTONA_V2_API_URL": url}, {"DAYTONA_API_KEY": server.key},
-                            {"DAYTONA_V2_API_URL": url, "VMPAL_SANDBOX_KEY": server.key}, {**daytona, **vmpal},
-                            {**daytona, "DAYTONA_V2_API_URL": url + "?private"}):
+                            {"VMPAL_V1_API_URL": url, "DAYTONA_API_KEY": server.key},
+                            {"VMPAL_API_KEY": server.key, "VMPAL_SANDBOX_URL": url},
+                            {**client, "VMPAL_V1_API_URL": url + "?private"}, retired, {**unrelated, **retired}):
                 with Program(language, VMPAL_SANDBOX_SOCKET=server.path, **invalid) as program:
                     failed = program.fails("list")
-                    check(failed and failed.kind == "SandboxError" and next(iter(invalid)).split("_")[0] in str(failed)
+                    check(failed and failed.kind == "SandboxError" and "VMPAL" in str(failed)
                           and "private" not in str(failed) and not server.requests,
                           f"{language}: rejects {list(invalid)} before connecting", failed)
-            pairs = (client, daytona) if local else (client, daytona, vmpal)
-            for pair in pairs:
-                label = f"{language} {prefix or 'local'} with {next(iter(pair))}"
+            for mode, pair in (("VMPal", client), ("independent Daytona", {**client, **unrelated}),
+                               ("retired variables ignored", {**client, **retired})):
+                label = f"{language} {prefix or 'local'} with {mode}"
                 server.requests.clear()
                 with Program(language, VMPAL_SANDBOX_SOCKET=server.path, **pair) as program:
                     box = program("create", image=IMAGE)
@@ -578,10 +584,16 @@ def client_sandbox(language, local=False):
                     check(box == "box" and options.get("network_policy", {}).get("block_all") is True
                           and "hold" not in options and options.get("idempotency_key"), f"{label}: isolated by default", options)
                     check(program("list")[0]["id"] == box and program("info", box=box)["state"] == "ready", f"{label}: list and info")
+                    for _ in range(2):
+                        program("create", image=IMAGE, options={"idempotencyKey": "ci-job-862"})
+                    check([r["idempotency_key"] for r in created[-2:]] == ["ci-job-862"] * 2,
+                          f"{label}: caller key survives repeated creates")
                     previous = server.requests.copy()
-                    check(program.fails("screenshot", box=box) and server.requests == previous, f"{label}: no image desktop")
+                    for op in ("screenshot", "find", "mouseDown"):
+                        check(program.fails(op, box=box) and server.requests == previous, f"{label}: no image desktop ({op})")
                     domains = ["api.example.org"]
-                    for invalid in ({"secrets": ["TEST_TOKEN"]}, {"network": "internet", "allowDomains": domains},
+                    for invalid in ({"idempotencyKey": "a b"}, {"idempotencyKey": "a" * 513},
+                                    {"secrets": ["TEST_TOKEN"]}, {"network": "internet", "allowDomains": domains},
                                     {"secrets": ["TEST_TOKEN=example"], "allowDomains": domains}):
                         check(program.fails("create", image=IMAGE, options=invalid) and server.requests == previous,
                               f"{label}: refuse conflicting or incomplete access settings")
@@ -605,13 +617,74 @@ def client_sandbox(language, local=False):
             server.stop()
 
 
+def desktop(program, box, label, tree, png, actions, sessions):
+    """One handle owns its refs and held inputs, even across multiple HTTP requests."""
+    expected = [{"action": "position"}]  # One request before reconnecting.
+
+    def read(op, **fields):
+        expected.append({"action": "tree" if op in ("display", "windows", "find") else op})
+        return program(op, box=box, **fields)
+
+    check(read("screenshot") == png, f"{label}: binary PNG after reconnect")
+    check(read("tree") == tree, f"{label}: accessibility tree")
+    check(read("position") == {"x": 0, "y": 37}, f"{label}: cursor position")
+    check(read("display") == tree["screen"], f"{label}: screen size")
+    check(read("windows") == tree["windows"], f"{label}: windows in guest order")
+    found = read("find", name="SAVE", role="button")
+    check([item["ref"] for item in found] == ["e1", "e5", "e6"], f"{label}: exact name and role in prompt, windows and shell", found)
+    check([item["ref"] for item in read("find", role="textbox")] == ["el_field"], f"{label}: role only")
+    check(read("find", name="missing") == [], f"{label}: no matching elements")
+    check(len(read("find")) == 6, f"{label}: all accessible elements")
+    drag = {"fromX": 0, "fromY": 2, "toX": 11, "toY": 13}
+    events = [{"action": "click", "x": 0, "y": 0}, {"action": "move", "x": 31, "y": 7},
+              {"action": "scroll", "x": 2, "y": 0, "deltaX": 0, "deltaY": -2},
+              {"action": "type", "text": "hello!"}, {"action": "press", "key": "Ctrl+C"},
+              {"action": "drag", **drag}, {"action": "drag", **drag, "durationMs": 50},
+              {"action": "holdKey", "key": "a", "durationMs": 30000},
+              {"action": "keyDown", "key": "Shift"}, {"action": "mouseDown"},
+              {"action": "move", "x": 2, "y": 5}, {"action": "mouseUp"},
+              {"action": "keyUp", "key": "Shift"}, {"action": "releaseInput"},
+              {"action": "clickElement", "ref": found[0]["ref"]}, {"action": "clickText", "name": "Save as"},
+              {"action": "focus", "ref": "el_field"}, {"action": "setValue", "ref": "el_field", "value": "café"},
+              {"action": "setValue", "ref": "el_field", "value": ""}]
+    for event in events:
+        op = event["action"]
+        program(op, box=box, **{k: v for k, v in event.items() if k != "action"})
+        if op == "clickText":
+            event = {**event, "action": "clickElement"}
+        elif op == "drag" and "durationMs" not in event:
+            event = {**event, "durationMs": 500}
+        expected.append(event)
+    check(actions == expected, f"{label}: desktop action payloads", actions)
+    check(len(set(sessions[1:])) == 1 and sessions[0] != sessions[1] and
+          all(uuid.UUID(s).version == 4 for s in sessions), f"{label}: a fresh, stable desktop session per handle")
+    for op, fields in (("drag", {**drag, "durationMs": 49}), ("holdKey", {"key": "a", "durationMs": 30001}),
+                       ("keyDown", {"key": ""}), ("focus", {"ref": " "}), ("clickText", {"name": ""})):
+        check(program.fails(op, box=box, **fields) and actions == expected, f"{label}: invalid {op} rejected before HTTP")
+    failed = program.fails("clickText", box=box, name="Save")
+    check(failed and failed.status == 409, f"{label}: reject an ambiguous element name", failed)
+    for op, fields in (("type", {"text": "once"}), ("setValue", {"ref": "el_field", "value": "once"})):
+        before = len(actions)
+        check(program.fails(op, box=box, **fields) and len(actions) == before + 1,
+              f"{label}: never retry {op} after response loss")
+    check(program.fails("press", box=box, key="Broken"), f"{label}: check input acknowledgement")
+
+
 def vm_clones(language):
     """VM clones use native lifecycle, command and file routes on all three endpoints."""
     for mode, prefix in (("discovery", "/v1"), ("local key", ""), ("Fleet", "/v1/sandbox")):
         label = f"{language} {mode}"
-        created, deleted, data, actions = [], [], {}, []
+        created, deleted, data, actions, sessions = [], [], {}, [], []
         png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aFQAAAABJRU5ErkJggg=="
-        tree = {"screen": {"width": 1, "height": 1}, "windows": []}
+        button = {"role": "Button", "x": 10, "y": 4, "width": 20, "height": 8, "name": "Save"}
+        tree = {"screen": {"width": 1280, "height": 800},
+                "prompt": {"elements": [{**button, "ref": "e1"}]},
+                "windows": [{"id": "a", "app": "Editor", "title": "Note", "flags": ["focused"], "box": [0, 0, 800, 600],
+                             "elements": [{**button, "ref": "el_field", "role": "textbox", "states": ["editable", "focused"]},
+                                          {**button, "ref": "e3", "name": "Save as"},
+                                          {"role": "button", "x": 8, "y": 5, "width": 8, "height": 4, "ref": "e4", "text": "Save"}]},
+                            {"id": "b", "app": "Editor", "title": "Copy", "elements": [{**button, "ref": "e5"}]}],
+                "shell": [{**button, "ref": "e6", "name": "save"}]}
         ready = {"id": "vm_box", "state": "ready", "class": "vm", "image": "Dev Mac", "network": "shared"}
         if mode != "discovery":
             ready["status"] = "running"
@@ -633,7 +706,10 @@ def vm_clones(language):
                 return 200, ready
             if call == "POST /sandboxes/vm_box/computer" and not query:
                 action = json.loads(body)
+                sessions.append(action.pop("session", None))
                 actions.append(action)
+                if action == {"action": "position"}:
+                    return 200, {"x": 0, "y": 37}
                 if action == {"action": "screenshot"}:
                     if data.get("deny"):
                         return 403, {"message": "Access revoked"}
@@ -642,7 +718,9 @@ def vm_clones(language):
                     return 200, tree
                 if action.get("key") == "Broken":
                     return 200, {"ok": False}
-                if action.get("text") == "once":
+                if action == {"action": "clickElement", "name": "Save"}:
+                    return 409, {"message": "Several controls match"}
+                if action.get("text") == "once" or action.get("value") == "once":
                     request.close_connection = True
                     return None
                 return 200, {"ok": True}
@@ -693,10 +771,12 @@ def vm_clones(language):
                         options.update(restricted)
                         expected.update(network_policy={"block_all": True, "allow_domains": restricted["allowDomains"]},
                                         secrets=restricted["secrets"])
+                    request_id = str(uuid.uuid4())
+                    options["idempotencyKey"] = request_id
                     box = program("clone", vm="Dev Mac", options=options)
                     key = created[0].get("idempotency_key")
                     check(box == "vm_box" and created == [{"vm": "Dev Mac", **expected, "idempotency_key": key}] * 2
-                          and key and uuid.UUID(key).version == 4, f"{label}: repeat the same clone request", created)
+                          and key == request_id, f"{label}: repeat the clone with the caller UUID", created)
                     check(program("info", box=box)["network"] == "shared", f"{label}: native info")
                     argv = ["cmd.exe", "/c", "echo hi"]
                     check(program("exec", box=box, command=argv)["stdout"] == "hi", f"{label}: native command and poll")
@@ -709,20 +789,10 @@ def vm_clones(language):
                     program("upload", box=box, **{"from": str(source), "to": "/workspace/source"})
                     program("download", box=box, **{"from": "/workspace/source", "to": str(folder / "result")})
                     check((folder / "result").read_bytes() == b"hello", f"{label}: native archive")
+                    program("position", box=box)
                     found = program("connect", name=box)
                     check(program("read", box=found, path="test") == "YQ==", f"{label}: reconnect VM by ID")
-                    check(program("screenshot", box=found) == png, f"{label}: binary PNG after reconnect")
-                    check(program("tree", box=found) == tree, f"{label}: accessibility tree")
-                    events = [{"action": "click", "x": 0, "y": 0}, {"action": "move", "x": 31, "y": 7},
-                              {"action": "scroll", "x": 2, "y": 0, "deltaX": 0, "deltaY": -2},
-                              {"action": "type", "text": "hello!"}, {"action": "press", "key": "Ctrl+C"}]
-                    for event in events:
-                        program(event["action"], box=found, **{k: v for k, v in event.items() if k != "action"})
-                    check(actions == [{"action": "screenshot"}, {"action": "tree"}, *events],
-                          f"{label}: desktop action payloads", actions)
-                    check(program.fails("type", box=found, text="once") and len(actions) == len(events) + 3,
-                          f"{label}: never retry an input event after response loss", actions)
-                    check(program.fails("press", box=found, key="Broken"), f"{label}: check input acknowledgement")
+                    desktop(program, found, label, tree, png, actions, sessions)
                     data["deny"] = True
                     failed = program.fails("screenshot", box=found)
                     check(failed and failed.status == 403 and "Access revoked" in str(failed),
@@ -738,8 +808,7 @@ def vm_clones(language):
                               and "/hold" not in call for call in server.requests), f"{label}: no hold or fallback", server.requests)
                 if mode == "Fleet":
                     previous = server.requests.copy()
-                    for invalid in ({"VMPAL_API_KEY": ""}, {"VMPAL_V1_API_URL": "ftp://invalid"},
-                                    {"VMPAL_SANDBOX_URL": url, "VMPAL_SANDBOX_KEY": server.key}):
+                    for invalid in ({"VMPAL_API_KEY": ""}, {"VMPAL_V1_API_URL": "ftp://invalid"}):
                         with Program(language, **{**env, **invalid}) as program:
                             check(program.fails("clone", vm="dev") and previous == server.requests,
                                   f"{label}: bad client configuration never falls back to discovery")

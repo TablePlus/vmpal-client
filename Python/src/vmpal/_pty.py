@@ -70,12 +70,15 @@ def _get(client: Client, path: str, query: dict[str, Any], deadline: float | Non
 
 
 def _next_logs(client: Client, path: str, cursor: str, encoding: str,
-               deadline: float | None = None) -> dict[str, Any]:
+               deadline: float | None = None, *, wait: bool = True, limit: int | None = None) -> dict[str, Any]:
     """Read a toolbox log ring, reporting a gap once if a cursor expires."""
     after = cursor
     while True:
         try:
-            page = _get(client, path + "/logs", {"cursor": after, "encoding": encoding}, deadline)
+            query: dict[str, Any] = {"cursor": after, "encoding": encoding}
+            if limit is not None:
+                query["limit"] = limit
+            page = _get(client, path + "/logs", query, deadline)
         except SandboxError as error:
             if error.status != 409 or after == "0":
                 raise
@@ -84,24 +87,39 @@ def _next_logs(client: Client, path: str, cursor: str, encoding: str,
         frames = page.get("frames")
         if not isinstance(frames, list) or not isinstance(page.get("eof"), bool):
             raise SandboxError("Invalid toolbox log page.")
-        if frames or page["eof"]:
-            next_cursor = page.get("nextCursor")
-            if (not isinstance(next_cursor, str) or not next_cursor.isascii() or not next_cursor.isdecimal()
-                    or len(next_cursor) > 20 or int(next_cursor) < int(cursor) + bool(frames)):
+        if not wait or frames or page["eof"]:
+            next_cursor = _cursor(page.get("nextCursor", ""))
+            if int(next_cursor) < int(cursor) + bool(frames):
                 raise SandboxError("Invalid toolbox log cursor.")
-            page["truncatedHead"] = after == "0" and (cursor != "0" or bool(page.get("truncatedHead")))
+            if after == "0" and cursor != "0":
+                page["truncatedHead"] = True
+            elif wait:
+                page["truncatedHead"] = after == "0" and bool(page.get("truncatedHead"))
             return page
         time.sleep(min(0.1, _remaining(deadline)))
+
+
+def _write_stdin(client: Client, path: str, data: str | bytes) -> None:
+    payload = data.encode() if isinstance(data, str) else data
+    body = {"data": base64.b64encode(payload).decode("ascii"), "encoding": "base64"}
+    client.call("POST", path + "/stdin", body=body)
+
+
+def _cursor(value: str) -> str:
+    if (not isinstance(value, str) or not value.isascii() or not value.isdecimal()
+            or len(value) > 19 or int(value) >= 2**63):
+        raise SandboxError("Invalid process log cursor.")
+    return value
 
 
 class PTY:
     """An interactive terminal. Input, resize, wait and cancel can run while a read is pending."""
 
-    def __init__(self, client: Client, path: str, process_id: str):
+    def __init__(self, client: Client, path: str, process_id: str, cursor: str = "0"):
         self.id = process_id
         self._client = client
         self._path = path + "/" + _fleet.segment(process_id)
-        self._cursor = "0"
+        self._cursor = _cursor(cursor)
         self._eof = False
         self._reading = threading.Lock()
 
@@ -129,9 +147,16 @@ class PTY:
 
     def write(self, data: str | bytes) -> None:
         """Send bytes or UTF-8 text. Include a newline to submit a command."""
-        payload = data.encode() if isinstance(data, str) else data
-        body = {"data": base64.b64encode(payload).decode("ascii"), "encoding": "base64"}
-        self._client.call("POST", self._path + "/stdin", body=body)
+        _write_stdin(self._client, self._path, data)
+
+    @property
+    def cursor(self) -> str:
+        """Pass this to box.pty.connect() to resume after the last read."""
+        return self._cursor
+
+    def delete(self) -> None:
+        """Stop the terminal and discard its logs."""
+        self._client.call("DELETE", self._path)
 
     def resize(self, cols: int, rows: int) -> None:
         """Change the terminal dimensions in characters."""
@@ -166,8 +191,8 @@ class PTYMixin:
     _client: Client
     _toolbox: str | None
 
-    def start_pty(self, argv: Sequence[str] | None = None, *, cols: int = 80, rows: int = 24, cwd: str = "/workspace",
-                  user: str | None = None, env: Mapping[str, str] | None = None, timeout: float = 0) -> PTY:
+    def start(self, argv: Sequence[str] | None = None, *, cols: int = 80, rows: int = 24, cwd: str = "/workspace",
+              user: str | None = None, env: Mapping[str, str] | None = None, timeout: float = 0) -> PTY:
         """Open a shell or run argv directly. A nonzero timeout limits process lifetime in seconds."""
         if not self._toolbox:
             raise SandboxError("A PTY requires a Linux image and a VMPal Settings or Fleet client key.")

@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { SandboxError, type Client, type Write } from "./client.ts";
+import { nextToolboxLogs, processTimeout, type LogPage } from "./process-io.ts";
+import { SandboxError, type Client, type TransferOptions, type Write } from "./client.ts";
 import type { Answer, CreateOptions, SandboxInfo, StartOptions } from "./sandbox.ts";
 import { pack, unpack } from "./tar.ts";
 
@@ -30,7 +30,7 @@ export function validID(id: string): string {
   return id;
 }
 
-function info(box: Box | (SandboxInfo & { class: "vm" })): SandboxInfo {
+export function info(box: Box | (SandboxInfo & { class: "vm" })): SandboxInfo {
   if ("state" in box) return box;
   const { id, name, status, error } = box;
   const state = status === "running" ? "ready"
@@ -68,7 +68,8 @@ export function policy(client: Client, allowDomains: readonly string[] = [], sec
   return { network_policy: { block_all: true, allow_domains: allowDomains }, secrets: secrets.length ? secrets : undefined };
 }
 
-export async function create(client: Client, image: string, options: CreateOptions, policyFields: ReturnType<typeof policy>): Promise<SandboxInfo> {
+export async function create(client: Client, image: string, options: CreateOptions, policyFields: ReturnType<typeof policy>,
+  deadline: number): Promise<SandboxInfo> {
   const { name, cpus, memoryMB, diskGB, platform, network = "off", idleSeconds = 1800, lifetimeSeconds = 43200, timeout = 600 } = options;
   if (network !== "off" && network !== "internet") throw new SandboxError("network must be off or internet.");
   if (!Number.isFinite(timeout) || timeout <= 0) throw new SandboxError("timeout must be positive.");
@@ -83,9 +84,9 @@ export async function create(client: Client, image: string, options: CreateOptio
       idle_expiry_seconds: idleSeconds, timeout_seconds: lifetimeSeconds, wake_on_request: options.wakeOnRequest,
       on_timeout: options.onTimeout, on_idle_timeout: options.onIdleTimeout,
     },
-    idempotency_key: randomUUID(), wait_seconds: 0, create_timeout_seconds: Math.ceil(timeout),
+    idempotency_key: options.idempotencyKey ?? randomUUID(), wait_seconds: 0, create_timeout_seconds: Math.ceil(timeout),
   };
-  return info(await client.call<Box>("POST", "/sandboxes", { body, again: true, timeoutMs: timeout * 1000, signal: options.signal }));
+  return info(await client.submitCreate<Box>("/sandboxes", body, deadline, options.capacityRetry, options.signal));
 }
 
 export async function get(client: Client, sandbox: string, timeoutMs?: number, signal?: AbortSignal, target?: string): Promise<SandboxInfo> {
@@ -133,14 +134,6 @@ export function toolbox(sandbox: string): string {
   return sandbox.replace(/^\/sandboxes\//, "/toolbox/");
 }
 
-interface Logs {
-  frames: { channel: "stdout" | "stderr"; data: string }[];
-  nextCursor: string;
-  firstAvailableCursor: string;
-  truncatedHead?: boolean;
-  eof: boolean;
-}
-
 interface ProcessInfo {
   id: string;
   state: string;
@@ -149,7 +142,7 @@ interface ProcessInfo {
   signal?: string;
   startedAt: string;
   exitedAt: string;
-  logs?: Logs;
+  logs?: LogPage;
 }
 
 export class FleetProcess {
@@ -160,26 +153,26 @@ export class FleetProcess {
   #cursor = "0";
   #cancelled = false;
 
-  private constructor(client: Client, path: string, process: ProcessInfo) {
+  constructor(client: Client, path: string, id: string, process?: ProcessInfo) {
     this.#client = client;
-    this.id = validID(process.id);
+    this.id = validID(id);
     this.#path = `${path}/${encodeURIComponent(this.id)}`;
     this.#initial = process;
   }
 
-  static async start(client: Client, sandbox: string, argv: string[], options: StartOptions, wait: number): Promise<FleetProcess> {
+  static async start(client: Client, sandbox: string, argv: string[], options: StartOptions, wait: number, signal?: AbortSignal): Promise<FleetProcess> {
     const { cwd, env, user, stdin, timeout = 600, outputLimit } = options;
     if (outputLimit !== undefined) throw new SandboxError("Fleet keeps its own log limit. Omit outputLimit.");
     const path = toolbox(sandbox) + "/processes";
     const body = {
       kind: "exec", argv, cwd: absolute(cwd ?? "/workspace"), env, user, stdin: stdin ? "open" : "closed",
-      timeoutMs: Math.ceil(timeout * 1000),
+      timeoutMs: processTimeout(timeout),
     };
     // A toolbox process has no idempotency key. Never retry a launch.
     const process = await client.call<ProcessInfo>("POST", path, {
-      body, query: { waitMs: stdin ? 0 : wait * 1000, logs: "text" },
+      body, signal, query: { waitMs: stdin ? 0 : wait * 1000, logs: "text" },
     });
-    const job = new FleetProcess(client, path, process);
+    const job = new FleetProcess(client, path, process.id, process);
     if (stdin && process.state !== "terminal") {
       try {
         await client.call("POST", job.#path + "/stdin", { body: { data: stdin, eof: true } });
@@ -207,31 +200,21 @@ export class FleetProcess {
     }
   }
 
-  async #logs(): Promise<Logs> {
-    const read = (cursor: string) => this.#client.call<Logs>("GET", this.#path + "/logs", { query: { cursor }, again: true });
-    try {
-      return await read(this.#cursor);
-    } catch (error) {
-      // If the cursor expired, zero starts at the first remaining frame.
-      if (!(error instanceof SandboxError && error.status === 409 && this.#cursor !== "0")) throw error;
-      return read("0");
-    }
-  }
-
-  async read(): Promise<Answer> {
+  async read(signal?: AbortSignal): Promise<Answer> {
     const initial = this.#initial;
     this.#initial = undefined;
-    const page = initial?.logs ?? await this.#logs();
+    const page = initial?.logs ?? await nextToolboxLogs(this.#client, this.#path, this.#cursor, "text", signal);
+    const frames: NonNullable<Answer["frames"]> = [];
+    for (const { channel, data } of page.frames) {
+      if (channel === "stdout" || channel === "stderr") frames.push({ channel, data });
+    }
     const answer: Answer = {
-      jobId: this.id, state: "running", frames: page.frames,
-      truncated: this.#cursor === "0" ? page.truncatedHead : Number(page.firstAvailableCursor) > Number(this.#cursor),
+      jobId: this.id, state: "running", frames,
+      truncated: page.truncatedHead || (this.#cursor !== "0" && BigInt(page.firstAvailableCursor) > BigInt(this.#cursor)),
     };
     this.#cursor = page.nextCursor;
-    if (!page.eof) {
-      if (!initial && !page.frames.length) await delay(250);
-      return answer;
-    }
-    const ended = initial?.state === "terminal" ? initial : await this.#client.call<ProcessInfo>("GET", this.#path, { again: true });
+    if (!page.eof) return answer;
+    const ended = initial?.state === "terminal" ? initial : await this.#client.call<ProcessInfo>("GET", this.#path, { again: true, signal });
     const state = ended.reason === "timed_out" ? "timedOut" : this.#cancelled ? "cancelled"
       : ended.exitCode === 0 ? "succeeded" : "failed";
     return {
@@ -247,12 +230,12 @@ export function absolute(file: string): string {
   return path.posix.resolve("/workspace", file);
 }
 
-export function read(client: Client, sandbox: string, file: string): AsyncGenerator<Buffer> {
-  return client.download(toolbox(sandbox) + "/files/download", { path: absolute(file) });
+export function read(client: Client, sandbox: string, file: string, options?: TransferOptions): AsyncGenerator<Buffer> {
+  return client.download(toolbox(sandbox) + "/files/download", { path: absolute(file) }, options);
 }
 
-export function write(client: Client, sandbox: string, file: string, send: (write: Write) => Promise<void>): Promise<void> {
-  return client.upload(toolbox(sandbox) + "/files/upload", { path: absolute(file), atomic: "true" }, send, true);
+export function write(client: Client, sandbox: string, file: string, send: (write: Write) => Promise<void>, options?: TransferOptions): Promise<void> {
+  return client.upload(toolbox(sandbox) + "/files/upload", { path: absolute(file), atomic: "true" }, send, true, options);
 }
 
 // Only directories need tar in the guest. Keep the staging archive separate from the user's files.
@@ -265,16 +248,25 @@ async function archive(client: Client, sandbox: string, work: (file: string) => 
   }
 }
 
-async function tar(client: Client, sandbox: string, args: string[]): Promise<void> {
-  const command = await FleetProcess.start(client, sandbox, ["tar", ...args], { cwd: "/" }, 25);
+async function tar(client: Client, sandbox: string, args: string[], signal?: AbortSignal): Promise<void> {
+  // Request the process ID immediately so cancellation can interrupt a long tar operation.
+  const command = await FleetProcess.start(client, sandbox, ["tar", ...args], { cwd: "/" }, signal ? 0 : 25, signal);
   let result: Answer;
-  do {
-    result = await command.read();
-  } while (result.state === "running");
+  try {
+    do {
+      signal?.throwIfAborted();
+      result = await command.read(signal);
+    } while (result.state === "running");
+  } catch (error) {
+    await command.cancel().catch(() => {});
+    signal?.throwIfAborted();
+    throw error;
+  }
   if (result.state !== "succeeded") throw new SandboxError("Couldn't copy the folder. The sandbox image needs tar.");
 }
 
-export async function upload(client: Client, sandbox: string, item: string, folder: string, name: string): Promise<void> {
+export async function upload(client: Client, sandbox: string, item: string, folder: string, name: string, options: TransferOptions): Promise<void> {
+  const { signal } = options;
   const target = absolute(folder);
   if (name) {
     const file = path.posix.join(target, name);
@@ -282,36 +274,37 @@ export async function upload(client: Client, sandbox: string, item: string, fold
     try {
       const mode = ((await source.stat()).mode & 0o777).toString(8);
       await write(client, sandbox, file, async (send) => {
-        for await (const part of source.createReadStream()) await send(part);
-      });
-      await client.call("POST", toolbox(sandbox) + "/files/permissions", { query: { path: file, mode } });
+        for await (const part of source.createReadStream({ signal })) await send(part);
+      }, options);
+      await client.call("POST", toolbox(sandbox) + "/files/permissions", { query: { path: file, mode }, signal });
     } finally {
       await source.close();
     }
     return;
   }
   await archive(client, sandbox, async (file) => {
-    await write(client, sandbox, file, (send) => pack(item, "", send));
-    await client.call("POST", toolbox(sandbox) + "/files/folder", { query: { path: target } });
-    await tar(client, sandbox, ["-xf", file, "-C", target]);
+    await write(client, sandbox, file, (send) => pack(item, "", send), options);
+    await client.call("POST", toolbox(sandbox) + "/files/folder", { query: { path: target }, signal });
+    await tar(client, sandbox, ["-xf", file, "-C", target], signal);
   });
 }
 
-export async function download(client: Client, sandbox: string, source: string, staging: string): Promise<void> {
+export async function download(client: Client, sandbox: string, source: string, staging: string, options: TransferOptions): Promise<void> {
+  const { signal } = options;
   const file = absolute(source);
   const stat = await client.call<{ isDir: boolean; permissions: string }>("GET", toolbox(sandbox) + "/files/info", {
-    query: { path: file }, again: true,
+    query: { path: file }, again: true, signal,
   });
   const target = path.join(staging, "item");
   if (!stat.isDir) {
     const mode = parseInt(stat.permissions, 8) & 0o777;
-    await fs.writeFile(target, read(client, sandbox, file), { flag: "wx", mode });
+    await fs.writeFile(target, read(client, sandbox, file, options), { flag: "wx", mode });
     return;
   }
   if (file === "/") throw new SandboxError("Choose a folder inside the sandbox to download.");
   await fs.mkdir(target);
   await archive(client, sandbox, async (temp) => {
-    await tar(client, sandbox, ["-cf", temp, "-C", file, "."]);
-    await unpack(read(client, sandbox, temp), target);
+    await tar(client, sandbox, ["-cf", temp, "-C", file, "."], signal);
+    await unpack(read(client, sandbox, temp, options), target);
   });
 }

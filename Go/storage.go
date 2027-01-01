@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-// Image is a captured disk on a local Mac or Linux host. Pass its ID to Create.
+// Image is a captured disk on a local or Fleet host. Pass its ID to Create.
 type Image struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
@@ -63,12 +63,12 @@ func (c *Client) storageClient() (*Client, error) {
 		return nil, err
 	}
 	if !client.keyed {
-		return nil, errors.New("named volumes and disk images require a local Settings client key on macOS or Linux")
+		return nil, errors.New("use a Settings key for volumes or a Settings or Fleet key for disk images")
 	}
 	return client, nil
 }
 
-// CaptureImage saves a persistent disk locally. Use the returned ID to create
+// CaptureImage saves a persistent disk on its host. Use the returned ID to create
 // independent sandboxes. The server rejects mounts and network policies.
 func (s *Sandbox) CaptureImage(ctx context.Context, name string) (*Image, error) {
 	if err := s.checkLifecycle(); err != nil {

@@ -22,6 +22,7 @@ const waitSeconds = 25
 type CreateOptions struct {
 	// These options require a Settings or Fleet client key. Volumes are local only.
 	Persistent      bool              `json:"-"`
+	IdempotencyKey  string            `json:"-"` // Up to 512 visible ASCII bytes. Empty generates a new key.
 	WakeOnRequest   bool              `json:"-"`
 	OnTimeout       string            `json:"-"` // "stop", "pause" or "delete".
 	OnIdleTimeout   string            `json:"-"`
@@ -40,7 +41,9 @@ type CreateOptions struct {
 	IdleSeconds     int               `json:"idleSeconds,omitempty"`
 	LifetimeSeconds int               `json:"lifetimeSeconds,omitempty"`
 	Keep            bool              `json:"-"`
+	NoWait          bool              `json:"-"` // Return once accepted. Call Wait before using the sandbox.
 	Timeout         time.Duration     `json:"-"` // Maximum startup wait. Defaults to ten minutes.
+	CapacityRetry   time.Duration     `json:"-"` // Retry window after a capacity refusal. Settings or Fleet only. Zero disables it.
 }
 
 // Job describes one command in an Info response.
@@ -74,6 +77,7 @@ type Info struct {
 	Name            string            `json:"name,omitempty"`
 	Image           string            `json:"image"`
 	State           string            `json:"state"`
+	Status          string            `json:"status,omitempty"` // Detailed status from a Settings or Fleet client.
 	Error           string            `json:"error,omitempty"`
 	EndReason       string            `json:"endReason,omitempty"`
 	Network         string            `json:"network,omitempty"`
@@ -87,11 +91,12 @@ type Info struct {
 
 // Sandbox refers to one VM. Call Delete when finished, even after a failed command.
 type Sandbox struct {
-	Computer Computer // Desktop controls for a clone returned by CreateFromVM or Connect.
-	toolbox  string   // Set for client-key Linux sandboxes only.
-	ID       string
-	client   *Client
-	release  context.CancelFunc
+	Computer  Computer // Desktop controls for a VM clone or a Linux image after StartDesktop.
+	toolbox   string   // Set for client-key Linux sandboxes only.
+	ID        string
+	client    *Client
+	release   context.CancelFunc
+	buildLogs string // Snapshot at CreateFromBuild, independent of the client history.
 }
 
 func sandboxPath(id string) (string, error) {
@@ -120,6 +125,25 @@ func (s *Sandbox) transfer(ctx context.Context, method, resource, path string, b
 	return s.client.open(ctx, method, base+"/"+resource, url.Values{"path": {path}}, nil, body)
 }
 
+func (c *Client) validateCreate(o CreateOptions) (*networkPolicy, error) {
+	if o.IdempotencyKey != "" {
+		if !c.keyed {
+			return nil, errors.New("IdempotencyKey for an image requires a Settings or Fleet client key")
+		}
+		if !imageKey.MatchString(o.IdempotencyKey) {
+			return nil, errors.New("IdempotencyKey must contain at most 512 visible ASCII bytes without whitespace")
+		}
+	}
+	policy, err := c.policy(o.Network, o.AllowDomains, o.Secrets)
+	if err != nil {
+		return nil, err
+	}
+	if err := o.validateLifecycle(c.keyed); err != nil {
+		return nil, err
+	}
+	return policy, c.validateCapacityRetry(o.CapacityRetry)
+}
+
 // Create waits for the image and VM to become ready. A failed startup is
 // cleaned up even if the caller's context has already expired.
 func (c *Client) Create(ctx context.Context, image string, opts *CreateOptions) (*Sandbox, error) {
@@ -131,11 +155,8 @@ func (c *Client) Create(ctx context.Context, image string, opts *CreateOptions) 
 	if err != nil {
 		return nil, err
 	}
-	policy, err := client.policy(o.Network, o.AllowDomains, o.Secrets)
+	policy, err := client.validateCreate(o)
 	if err != nil {
-		return nil, err
-	}
-	if err := o.validateLifecycle(client.keyed); err != nil {
 		return nil, err
 	}
 	if client.keyed {
@@ -149,21 +170,25 @@ func (c *Client) Create(ctx context.Context, image string, opts *CreateOptions) 
 		Image string `json:"image"`
 		Hold  bool   `json:"hold"`
 	}{o, image, !o.Keep}
-	return client.create(ctx, "/sandboxes", req, o.Timeout, !o.Keep, false)
+	return client.create(ctx, "/sandboxes", req, o.Timeout, o.CapacityRetry, !o.Keep, false, o.NoWait)
 }
 
 // CloneOptions selects a VM and a destination on its host. Empty locations
 // use the host's normal lookup and placement rules.
 type CloneOptions struct {
+	IdempotencyKey string        `json:"idempotency_key"`          // UUID. Empty generates a new UUID.
+	NoWait         bool          `json:"-"`                        // Return once accepted. Call Wait before using the clone.
 	AllowDomains   []string      `json:"-"`                        // Allow HTTP(S) to these domains only. Requires a client key.
 	Secrets        []string      `json:"-"`                        // Host variable names only. Requires AllowDomains.
 	SourceLocation string        `json:"sourceLocation,omitempty"` // Folder containing the source VM.
 	Location       string        `json:"location,omitempty"`       // Destination folder for the clone.
 	Computer       string        `json:"computer,omitempty"`       // Fleet computer to run on.
 	Timeout        time.Duration `json:"-"`                        // Startup wait. Defaults to ten minutes.
+	CapacityRetry  time.Duration `json:"-"`                        // Retry window after a capacity refusal. Settings or Fleet only.
 }
 
-// CreateFromVM clones a VM by name, ID or absolute .vmpal path on the host.
+// CreateFromVM clones an approved VM on a Mac, Windows or Linux host.
+// Shut down the source on Windows. Only Mac hosts allow network access for clones.
 // Set VMPAL_V1_API_URL and VMPAL_API_KEY together for a local client or Fleet.
 // The clone has no hold. Delete it when finished or let its idle limit expire.
 func (c *Client) CreateFromVM(ctx context.Context, vm string, opts *CloneOptions) (*Sandbox, error) {
@@ -178,33 +203,39 @@ func (c *Client) CreateFromVM(ctx context.Context, vm string, opts *CloneOptions
 	if opts != nil {
 		o = *opts
 	}
+	if o.IdempotencyKey == "" {
+		o.IdempotencyKey = newUUID()
+	} else if !fleetUUID.MatchString(o.IdempotencyKey) {
+		return nil, errors.New("IdempotencyKey for a VM clone must be a UUID")
+	}
 	policy, err := client.policy("", o.AllowDomains, o.Secrets)
 	if err != nil {
 		return nil, err
 	}
-	var id [16]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		return nil, err
-	}
-	id[6] = id[6]&0x0f | 0x40
-	id[8] = id[8]&0x3f | 0x80
 	req := struct {
 		CloneOptions
-		Network        *networkPolicy `json:"network_policy,omitempty"`
-		Bindings       []string       `json:"secrets,omitempty"`
-		VM             string         `json:"vm"`
-		IdempotencyKey string         `json:"idempotency_key"`
-	}{o, policy, o.Secrets, vm, fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])}
-	return client.create(ctx, "/sandboxes/from-vm", req, o.Timeout, false, true)
+		Network  *networkPolicy `json:"network_policy,omitempty"`
+		Bindings []string       `json:"secrets,omitempty"`
+		VM       string         `json:"vm"`
+	}{o, policy, o.Secrets, vm}
+	return client.create(ctx, "/sandboxes/from-vm", req, o.Timeout, o.CapacityRetry, false, true, o.NoWait)
 }
 
-func (c *Client) create(ctx context.Context, route string, req any, timeout time.Duration, held, retry bool) (*Sandbox, error) {
+func newUUID() string {
+	var id [16]byte
+	rand.Read(id[:])
+	id[6] = id[6]&0x0f | 0x40
+	id[8] = id[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+}
+
+func (c *Client) create(ctx context.Context, route string, req any, timeout, capacityRetry time.Duration, held, retry, noWait bool) (*Sandbox, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
 	ready, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	info, err := c.fetchInfo(ready, "POST", route, nil, req, retry)
+	info, err := c.submitCreate(ready, route, req, capacityRetry, retry)
 	if err != nil {
 		return nil, err
 	}
@@ -217,6 +248,9 @@ func (c *Client) create(ctx context.Context, route string, req any, timeout time
 		hold, release := context.WithCancel(context.Background())
 		box.release = release
 		go c.hold(hold, path+"/hold")
+	}
+	if noWait && info.State == "creating" {
+		return box, nil
 	}
 	for info.State == "creating" {
 		q := url.Values{"wait": {strconv.Itoa(waitSeconds)}}
@@ -304,9 +338,10 @@ func (c *Client) Connect(ctx context.Context, name string) (*Sandbox, error) {
 
 func (c *Client) sandbox(id string, clone bool) *Sandbox {
 	s := &Sandbox{client: c, ID: id}
-	if clone {
-		s.Computer = Computer{box: s}
-	} else if c.keyed {
+	if clone || c.keyed && linuxDesktopID.MatchString(id) {
+		s.Computer = Computer{box: s, session: newUUID(), history: &desktopHistory{}}
+	}
+	if !clone && c.keyed {
 		s.toolbox = "/toolbox/" + url.PathEscape(id)
 	}
 	return s
@@ -330,18 +365,17 @@ func (client *Client) list(ctx context.Context) ([]Info, error) {
 		if err := client.call(ctx, "GET", "/sandboxes", query, nil, &data, true); err != nil {
 			return nil, err
 		}
-		if len(data) > 0 && data[0] == '[' {
-			// The native engine returns an unpaginated array.
-			err := json.Unmarshal(data, &list)
-			return list, err
-		}
-		// Client-key endpoints mix VM clones and Daytona Linux sandboxes.
-		// Their image fields have different types.
 		var page struct {
 			Sandboxes []json.RawMessage `json:"sandboxes"`
 			Next      string            `json:"next_cursor"`
 		}
-		if err := json.Unmarshal(data, &page); err != nil {
+		// Native responses are arrays. Both native and paginated responses
+		// need the same per-item normalization of image and user fields.
+		if len(data) > 0 && data[0] == '[' {
+			if err := json.Unmarshal(data, &page.Sandboxes); err != nil {
+				return nil, err
+			}
+		} else if err := json.Unmarshal(data, &page); err != nil {
 			return nil, err
 		}
 		for _, item := range page.Sandboxes {

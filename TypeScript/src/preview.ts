@@ -78,6 +78,24 @@ export class Ports {
     return page.ports.map(endpoint);
   }
 
+  /** List TCP listeners, including services without preview mappings. */
+  async listListening(): Promise<number[]> {
+    check(this.#enabled);
+    const page = await this.#client.call<{ ports: number[] }>("GET", toolbox(this.#path) + "/port", { again: true });
+    if (!Array.isArray(page?.ports) || page.ports.some(p => !Number.isInteger(p) || p < 1 || p > 65535)) {
+      throw new SandboxError("Invalid listening port list.");
+    }
+    return page.ports;
+  }
+
+  async isInUse(port: number): Promise<boolean> {
+    this.#port(port);
+    const path = toolbox(this.#path) + "/port/" + port + "/in-use";
+    const data = await this.#client.call<{ isInUse: boolean }>("GET", path, { again: true });
+    if (typeof data?.isInUse !== "boolean") throw new SandboxError("Invalid listening port response.");
+    return data.isInUse;
+  }
+
   async get(port: number): Promise<PreviewEndpoint> {
     return endpoint(await this.#client.call("GET", this.#port(port), { again: true }));
   }

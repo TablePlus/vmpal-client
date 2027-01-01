@@ -1,4 +1,4 @@
-"""Persistent Linux sandbox lifecycle and local, client-owned disks."""
+"""Persistent Linux sandbox lifecycle and client-owned disks."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from ._client import Client, SandboxError
 
 @dataclass(frozen=True)
 class Image:
-    """A disk captured on a local Mac or Linux host. Pass its ID to Sandbox.create."""
+    """A disk captured on a local or Fleet host. Pass its ID to Sandbox.create."""
 
     id: str
     name: str
@@ -61,18 +61,16 @@ def _volume(item: dict[str, Any]) -> Volume:
                   item.get("type", "disk"), item.get("created_at", ""), item.get("updated_at", ""))
 
 
-def _storage() -> Client:
-    client = Client.current()
+def _storage(client: Client) -> Client:
     if not client.keyed:
-        raise SandboxError("Named volumes and images require a local Settings client key on macOS or Linux.")
+        raise SandboxError("Use a Settings key for volumes or a Settings or Fleet key for disk images.")
     return client
 
 
 _T = TypeVar("_T", Image, Volume)
 
 
-def _list(kind: str, decode: Callable[[dict[str, Any]], _T]) -> list[_T]:
-    client = _storage()
+def _list(client: Client, kind: str, decode: Callable[[dict[str, Any]], _T]) -> list[_T]:
     result: list[_T] = []
     seen: set[str] = set()
     query: dict[str, Any] = {}
@@ -236,7 +234,7 @@ class LifecycleMixin:
         return reply
 
     def capture_image(self, name: str) -> Image:
-        """Capture a persistent disk locally. Pass image.id to Sandbox.create."""
+        """Capture a persistent disk on its host. Pass image.id to Sandbox.create."""
         self._check_lifecycle()
         if _resource(name).startswith("vmpal-image-"):
             raise SandboxError("Invalid image name.")
@@ -248,21 +246,22 @@ class LifecycleMixin:
             message = self._client.redacted(f"Captured image {image_id}, but could not read it.")
             raise SandboxError(message, error.status) from error
 
-    @staticmethod
-    def list_images() -> list[Image]:
-        return _list("images", _image)
 
-    @staticmethod
-    def get_image(id_or_name: str) -> Image:
-        return _image(_storage().call("GET", "/images/" + _resource(id_or_name), again=True))
+class StorageOperations:
+    __slots__ = ()
+    _client: Client
 
-    @staticmethod
-    def delete_image(id_or_name: str) -> None:
+    def list_images(self) -> list[Image]:
+        return _list(_storage(self._client), "images", _image)
+
+    def get_image(self, id_or_name: str) -> Image:
+        return _image(_storage(self._client).call("GET", "/images/" + _resource(id_or_name), again=True))
+
+    def delete_image(self, id_or_name: str) -> None:
         """Permanently delete a saved image by ID or name."""
-        _storage().call("DELETE", "/images/" + _resource(id_or_name))
+        _storage(self._client).call("DELETE", "/images/" + _resource(id_or_name))
 
-    @staticmethod
-    def create_volume(name: str, size_gib: int | None = None) -> Volume:
+    def create_volume(self, name: str, size_gib: int | None = None) -> Volume:
         """Create a local writable disk. The optional size is 1 to 512 GiB."""
         if _resource(name).startswith("vol_"):
             raise SandboxError("Invalid volume name.")
@@ -271,17 +270,14 @@ class LifecycleMixin:
             if type(size_gib) is not int or not 1 <= size_gib <= 512:
                 raise SandboxError("Volume size must be 1 to 512 GiB.")
             body["size_gib"] = size_gib
-        return _volume(_storage().call("POST", "/volumes", body=body))
+        return _volume(_storage(self._client).call("POST", "/volumes", body=body))
 
-    @staticmethod
-    def list_volumes() -> list[Volume]:
-        return _list("volumes", _volume)
+    def list_volumes(self) -> list[Volume]:
+        return _list(_storage(self._client), "volumes", _volume)
 
-    @staticmethod
-    def get_volume(id_or_name: str) -> Volume:
-        return _volume(_storage().call("GET", "/volumes/" + _resource(id_or_name), again=True))
+    def get_volume(self, id_or_name: str) -> Volume:
+        return _volume(_storage(self._client).call("GET", "/volumes/" + _resource(id_or_name), again=True))
 
-    @staticmethod
-    def delete_volume(id_or_name: str) -> None:
+    def delete_volume(self, id_or_name: str) -> None:
         """Permanently delete an unattached disk by ID or name. Avoid replaying a deletion by name."""
-        _storage().call("DELETE", "/volumes/" + _resource(id_or_name))
+        _storage(self._client).call("DELETE", "/volumes/" + _resource(id_or_name))

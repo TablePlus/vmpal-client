@@ -14,12 +14,19 @@ from ._client import CHUNK, SandboxError
 class _Writer(io.RawIOBase):
     def __init__(self, write: Callable[[bytes], None]):
         self._write = write
+        self._failed = False
 
     def writable(self) -> bool:
         return True
 
     def write(self, data) -> int:  # type: ignore[override]
-        self._write(bytes(data))
+        # tarfile can flush the failed buffer again while unwinding an exception.
+        if not self._failed:
+            try:
+                self._write(bytes(data))
+            except BaseException:
+                self._failed = True
+                raise
         return len(data)
 
 

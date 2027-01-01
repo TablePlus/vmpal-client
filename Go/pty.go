@@ -23,6 +23,7 @@ type PTYOptions struct {
 // PTYChunk contains raw terminal bytes, including any escape sequences.
 // The final chunk can have both Data and EOF. Truncated reports a gap before Data.
 type PTYChunk struct {
+	NextCursor     string
 	Data           []byte
 	EOF, Truncated bool
 }
@@ -62,9 +63,10 @@ func toolboxTimeout(timeout time.Duration) (int64, error) {
 	return timeout.Milliseconds(), nil
 }
 
-// StartPTY opens a terminal. The context controls startup only. Send "exit\n"
+// Start opens a terminal. The context controls startup only. Send "exit\n"
 // to close a shell normally, or use Cancel to terminate the process.
-func (s *Sandbox) StartPTY(ctx context.Context, opts *PTYOptions) (*PTY, error) {
+func (t *Terminals) Start(ctx context.Context, opts *PTYOptions) (*PTY, error) {
+	s := t.box
 	if s.toolbox == "" {
 		return nil, errors.New("a PTY requires a Linux image and a VMPal Settings or Fleet client key")
 	}
@@ -112,7 +114,18 @@ func (s *Sandbox) StartPTY(ctx context.Context, opts *PTYOptions) (*PTY, error) 
 // A toolbox log is a ring. After a cursor expires, zero starts at the oldest
 // frame still retained. Never deliver the same page twice.
 func (c *Client) nextToolboxLogs(ctx context.Context, path, cursor, encoding string) (logPage, error) {
+	return c.toolboxLogs(ctx, path, cursor, encoding, 0, true)
+}
+
+func (c *Client) toolboxLogs(ctx context.Context, path, cursor, encoding string, limit int, wait bool) (logPage, error) {
+	prev, err := strconv.ParseUint(cursor, 10, 63)
+	if err != nil {
+		return logPage{}, errors.New("invalid toolbox log cursor")
+	}
 	query := url.Values{"cursor": {cursor}, "encoding": {encoding}}
+	if limit > 0 {
+		query.Set("limit", strconv.Itoa(limit))
+	}
 	for {
 		var page logPage
 		err := c.call(ctx, "GET", path+"/logs", query, nil, &page, true)
@@ -123,13 +136,16 @@ func (c *Client) nextToolboxLogs(ctx context.Context, path, cursor, encoding str
 		if err != nil {
 			return page, err
 		}
-		if len(page.Frames) > 0 || page.EOF {
-			prev, _ := strconv.ParseUint(cursor, 10, 64)
-			next, parseErr := strconv.ParseUint(page.NextCursor, 10, 64)
+		if !wait || len(page.Frames) > 0 || page.EOF {
+			next, parseErr := strconv.ParseUint(page.NextCursor, 10, 63)
 			if parseErr != nil || next < prev || (next == prev && len(page.Frames) > 0) {
 				return page, errors.New("invalid toolbox log cursor")
 			}
-			page.TruncatedHead = query.Get("cursor") == "0" && (cursor != "0" || page.TruncatedHead)
+			if query.Get("cursor") == "0" && cursor != "0" {
+				page.TruncatedHead = true
+			} else if wait {
+				page.TruncatedHead = cursor == "0" && page.TruncatedHead
+			}
 			return page, nil
 		}
 		select {
@@ -150,13 +166,13 @@ func (p *PTY) Read(ctx context.Context) (*PTYChunk, error) {
 		return nil, ctx.Err()
 	}
 	if p.eof {
-		return &PTYChunk{EOF: true}, nil
+		return &PTYChunk{EOF: true, NextCursor: p.cursor}, nil
 	}
 	page, err := p.client.nextToolboxLogs(ctx, p.path, p.cursor, "base64")
 	if err != nil {
 		return nil, err
 	}
-	chunk := &PTYChunk{EOF: page.EOF, Truncated: page.TruncatedHead}
+	chunk := &PTYChunk{NextCursor: page.NextCursor, EOF: page.EOF, Truncated: page.TruncatedHead}
 	for _, frame := range page.Frames {
 		if frame.Channel != "pty" {
 			return nil, errors.New("unexpected terminal log channel")
@@ -172,8 +188,7 @@ func (p *PTY) Read(ctx context.Context) (*PTYChunk, error) {
 
 // Write sends bytes exactly as supplied, including any line endings.
 func (p *PTY) Write(ctx context.Context, data []byte) error {
-	body := map[string]string{"data": base64.StdEncoding.EncodeToString(data), "encoding": "base64"}
-	return p.client.call(ctx, "POST", p.path+"/stdin", nil, body, nil, false)
+	return writeProcess(ctx, p.client, p.path, data)
 }
 
 // Resize changes the terminal's dimensions in characters.
@@ -218,4 +233,56 @@ func (p *PTY) Cancel(ctx context.Context) error {
 		return nil
 	}
 	return err
+}
+
+// Terminals manages PTYs on a Linux sandbox with a Settings or Fleet key.
+type Terminals struct{ box *Sandbox }
+
+func (s *Sandbox) PTY() *Terminals { return &Terminals{box: s} }
+
+func (t *Terminals) List(ctx context.Context) ([]ProcessInfo, error) {
+	return t.box.Process().List(ctx, &ProcessListOptions{Kind: "pty"})
+}
+
+func (t *Terminals) Get(ctx context.Context, id string) (*ProcessInfo, error) {
+	info, err := t.box.Process().Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if info.Kind != "pty" {
+		return nil, errors.New("this process is not a terminal")
+	}
+	return info, nil
+}
+
+// Connect resumes an existing PTY. Pass a chunk's NextCursor to skip bytes
+// already read, or omit it to start at the oldest remaining output.
+func (t *Terminals) Connect(ctx context.Context, id string, cursor ...string) (*PTY, error) {
+	after := "0"
+	if len(cursor) > 1 {
+		return nil, errors.New("expected at most one terminal cursor")
+	}
+	if len(cursor) == 1 {
+		after = cursor[0]
+		if _, err := strconv.ParseUint(after, 10, 63); err != nil {
+			return nil, errors.New("invalid terminal cursor")
+		}
+	}
+	if _, err := t.Get(ctx, id); err != nil {
+		return nil, err
+	}
+	return &PTY{ID: id, client: t.box.client, path: t.box.toolbox + "/processes/" + id, reading: make(chan struct{}, 1), cursor: after}, nil
+}
+
+func (t *Terminals) Delete(ctx context.Context, id string) error {
+	p, err := t.Connect(ctx, id)
+	if err != nil {
+		return err
+	}
+	return p.Delete(ctx)
+}
+
+// Delete stops the terminal and removes its record and output.
+func (p *PTY) Delete(ctx context.Context) error {
+	return p.client.call(ctx, "DELETE", p.path, nil, nil, nil, false)
 }

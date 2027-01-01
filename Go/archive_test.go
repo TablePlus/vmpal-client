@@ -52,6 +52,10 @@ func TestPackRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if runtime.GOOS != "windows" {
+		// Set the fixture's exact mode independently of the caller's umask.
+		if err := os.Chmod(item, 0755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.Symlink(long, filepath.Join(folder, "link")); err != nil {
 			t.Fatal(err)
 		}

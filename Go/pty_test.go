@@ -93,7 +93,7 @@ func TestPTYInteraction(t *testing.T) {
 		}
 	})
 	ctx := t.Context()
-	p, err := box.StartPTY(ctx, &PTYOptions{Argv: []string{"sh", "-i"}, Cwd: "app", Cols: 100, Timeout: 1200 * time.Millisecond})
+	p, err := box.PTY().Start(ctx, &PTYOptions{Argv: []string{"sh", "-i"}, Cwd: "app", Cols: 100, Timeout: 1200 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,13 +123,13 @@ func TestPTYInteraction(t *testing.T) {
 func TestPTYRejectUnsupportedAndInvalid(t *testing.T) {
 	ctx := t.Context()
 	for _, box := range []*Sandbox{(&Client{}).sandbox("box", false), (&Client{keyed: true}).sandbox("vm_box", true)} {
-		if _, err := box.StartPTY(ctx, nil); err == nil {
+		if _, err := box.PTY().Start(ctx, nil); err == nil {
 			t.Error("accepted unsupported sandbox")
 		}
 	}
 	box := (&Client{keyed: true}).sandbox("box", false)
 	for _, options := range []PTYOptions{{Rows: -1}, {Cols: 65536}, {Timeout: -1}, {Cwd: "../oops"}} {
-		if _, err := box.StartPTY(ctx, &options); err == nil {
+		if _, err := box.PTY().Start(ctx, &options); err == nil {
 			t.Error("accepted invalid options")
 		}
 	}
@@ -146,7 +146,7 @@ func TestPTYCancelRead(t *testing.T) {
 			<-r.Context().Done()
 		}
 	})
-	p, err := box.StartPTY(ctx, nil)
+	p, err := box.PTY().Start(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

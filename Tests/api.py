@@ -2,7 +2,7 @@
 """Test the sandbox API contract (docs/api.md) with api.py --disposable.
 
 These tests create and delete sandboxes on a dedicated test engine.
-Set VMPAL_SANDBOX_SOCKET or both VMPAL_SANDBOX_URL and VMPAL_SANDBOX_KEY.
+Set VMPAL_SANDBOX_SOCKET to a dedicated engine socket.
 """
 import http.client
 import io
@@ -23,15 +23,10 @@ def require_disposable_engine():
     if "--disposable" not in sys.argv[1:]:
         sys.exit("Integration tests create and delete sandboxes. Pass --disposable only for a dedicated test engine.")
     path = os.getenv("VMPAL_SANDBOX_SOCKET")
-    url, key = os.getenv("VMPAL_SANDBOX_URL"), os.getenv("VMPAL_SANDBOX_KEY")
-    client_vars = ("VMPAL_V1_API_URL", "VMPAL_API_KEY", "DAYTONA_V2_API_URL", "DAYTONA_API_KEY")
-    if any(os.getenv(name) for name in client_vars) or (url or "").rstrip("/").endswith("/v1/sandbox"):
-        sys.exit("Native integration tests need an isolated engine. Unset all client credentials first.")
-    if path and not (url or key):
-        if Path(path).resolve() == (Path.home() / ".vmpal" / "docker.sock").resolve():
-            sys.exit("Refusing to test on the default VMPal socket.")
-    elif not (url and key and not path):
-        sys.exit("Set only VMPAL_SANDBOX_SOCKET or the pair VMPAL_SANDBOX_URL and VMPAL_SANDBOX_KEY.")
+    if not path or Path(path).resolve() == (Path.home() / ".vmpal" / "docker.sock").resolve():
+        sys.exit("Set VMPAL_SANDBOX_SOCKET to a dedicated engine socket outside the default location.")
+    if any(os.getenv(name) for name in ("VMPAL_V1_API_URL", "VMPAL_API_KEY", "VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY")):
+        sys.exit("Native integration tests need an isolated engine. Unset all VMPal client credentials first.")
 
 
 class Engine(http.client.HTTPConnection):
@@ -41,8 +36,6 @@ class Engine(http.client.HTTPConnection):
 
 
 def address():
-    if url := os.environ.get("VMPAL_SANDBOX_URL"):
-        return url, os.environ["VMPAL_SANDBOX_KEY"]
     connection = Engine("localhost")
     connection.request("POST", "/_vmpal/sandbox-api")
     given = json.loads(connection.getresponse().read())

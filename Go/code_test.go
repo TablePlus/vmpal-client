@@ -122,6 +122,89 @@ func TestRunCodeInterrupted(t *testing.T) {
 	}
 }
 
+func TestRunCodeIsolated(t *testing.T) {
+	for _, outcome := range []string{"success", "guest error", "start failed", "canceled", "cleanup failed"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var deleted, interrupted atomic.Int32
+			box := interpreterTestBox(t, "", func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if r.Method == "POST" {
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+				}
+				switch r.Method + " " + r.URL.Path {
+				case "POST /toolbox/box/sessions":
+					if body["kernel"] != "javascript" || body["cwd"] != "/workspace/src" || fmt.Sprint(body["env"]) != "map[A:B]" {
+						t.Error("missing session settings", body)
+					}
+					fmt.Fprint(w, `{"id":"temporary"}`)
+				case "POST /toolbox/box/processes":
+					if body["kind"] != "code" || body["sessionId"] != "temporary" || body["timeoutMs"] != float64(2500) || body["code"] != "1 + 2" || len(body) != 4 {
+						t.Error("wrong process settings", body)
+					}
+					if outcome == "start failed" {
+						w.WriteHeader(409)
+						return
+					}
+					fmt.Fprint(w, `{"id":"p","sessionId":"temporary"}`)
+				case "GET /toolbox/box/processes/p/logs":
+					if outcome == "canceled" {
+						cancel()
+						<-r.Context().Done()
+						return
+					}
+					fmt.Fprint(w, `{"frames":[],"nextCursor":"0","eof":true}`)
+				case "GET /toolbox/box/processes/p":
+					if outcome == "guest error" {
+						fmt.Fprint(w, `{"state":"terminal","exitCode":1,"reason":"exited"}`)
+						return
+					}
+					fmt.Fprint(w, `{"state":"terminal","exitCode":0,"reason":"exited"}`)
+				case "POST /toolbox/box/processes/p/signals":
+					interrupted.Add(1)
+					w.WriteHeader(204)
+				case "DELETE /toolbox/box/sessions/temporary":
+					deleted.Add(1)
+					if outcome == "cleanup failed" {
+						w.WriteHeader(503)
+						return
+					}
+					w.WriteHeader(204)
+				default:
+					t.Error("unexpected operation", r.Method, r.URL)
+					w.WriteHeader(400)
+				}
+			})
+			opts := &CodeOptions{Isolated: true, Language: "javascript", Cwd: "src", Env: map[string]string{"A": "B"}, Timeout: 2500 * time.Millisecond}
+			result, err := box.RunCode(ctx, "1 + 2", opts)
+			if opts.SessionID != "" || deleted.Load() != 1 {
+				t.Fatal("leaked the temporary session")
+			}
+			switch outcome {
+			case "canceled":
+				if !errors.Is(err, context.Canceled) || interrupted.Load() != 1 {
+					t.Fatal("missing interruption", err)
+				}
+			case "start failed":
+				if !errors.Is(err, ErrConflict) {
+					t.Fatal("lost startup failure", err)
+				}
+			case "cleanup failed":
+				if !errors.Is(err, ErrServiceUnavailable) || result == nil || !result.OK {
+					t.Fatal("lost result or cleanup error", err)
+				}
+			default:
+				if err != nil || result.OK != (outcome == "success") || result.SessionID != "temporary" {
+					t.Fatalf("wrong result %+v %v", result, err)
+				}
+			}
+		})
+	}
+}
+
 func TestRunCodeRejectUnsupported(t *testing.T) {
 	ctx := t.Context()
 	for _, box := range []*Sandbox{(&Client{}).sandbox("box", false), (&Client{keyed: true}).sandbox("vm_box", true)} {
@@ -135,5 +218,11 @@ func TestRunCodeRejectUnsupported(t *testing.T) {
 	}
 	if _, err := box.RunCode(ctx, "1", &CodeOptions{Language: "clojure"}); err == nil {
 		t.Error("invalid language")
+	}
+	guard := interpreterTestBox(t, "", func(http.ResponseWriter, *http.Request) { t.Error("created an invalid session") })
+	for _, opts := range []*CodeOptions{{Isolated: true, SessionID: "existing"}, {Isolated: true, Timeout: -1}} {
+		if _, err := guard.RunCode(ctx, "1", opts); err == nil {
+			t.Error("accepted conflicting options")
+		}
 	}
 }

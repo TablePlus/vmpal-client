@@ -32,6 +32,36 @@ async function run(op: string, call: any): Promise<unknown> {
       return (await box.computer.screenshot()).toString("base64");
     case "tree":
       return box.computer.tree();
+    case "display":
+      return box.computer.display();
+    case "windows":
+      return box.computer.windows();
+    case "find":
+      return box.computer.find({ name: call.name, role: call.role });
+    case "position":
+      return box.computer.position();
+    case "clickElement":
+      return box.computer.clickElement(call.ref);
+    case "clickText":
+      return box.computer.clickText(call.name);
+    case "focus":
+      return box.computer.focus(call.ref);
+    case "setValue":
+      return box.computer.setValue(call.ref, call.value);
+    case "drag":
+      return box.computer.drag(call.fromX, call.fromY, call.toX, call.toY, call.durationMs);
+    case "holdKey":
+      return box.computer.holdKey(call.key, call.durationMs);
+    case "keyDown":
+      return box.computer.keyDown(call.key);
+    case "keyUp":
+      return box.computer.keyUp(call.key);
+    case "mouseDown":
+      return box.computer.mouseDown();
+    case "mouseUp":
+      return box.computer.mouseUp();
+    case "releaseInput":
+      return box.computer.releaseInput();
     case "click":
       return box.computer.click(call.x, call.y);
     case "move":

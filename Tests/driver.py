@@ -48,6 +48,37 @@ def run(op: str, call: dict):
         return base64.b64encode(box.computer.screenshot()).decode()
     if op == "tree":
         return box.computer.tree()
+    if op == "display":
+        return box.computer.display()
+    if op == "windows":
+        return box.computer.windows()
+    if op == "find":
+        return box.computer.find(name=call.get("name"), role=call.get("role"))
+    if op == "position":
+        return box.computer.position()
+    if op == "clickElement":
+        return box.computer.click_element(call["ref"])
+    if op == "clickText":
+        return box.computer.click_text(call["name"])
+    if op == "focus":
+        return box.computer.focus(call["ref"])
+    if op == "setValue":
+        return box.computer.set_value(call["ref"], call["value"])
+    if op == "drag":
+        duration = {"duration_ms": call["durationMs"]} if "durationMs" in call else {}
+        return box.computer.drag(call["fromX"], call["fromY"], call["toX"], call["toY"], **duration)
+    if op == "holdKey":
+        return box.computer.hold_key(call["key"], call["durationMs"])
+    if op == "keyDown":
+        return box.computer.key_down(call["key"])
+    if op == "keyUp":
+        return box.computer.key_up(call["key"])
+    if op == "mouseDown":
+        return box.computer.mouse_down()
+    if op == "mouseUp":
+        return box.computer.mouse_up()
+    if op == "releaseInput":
+        return box.computer.release_input()
     if op == "click":
         return box.computer.click(call["x"], call["y"])
     if op == "move":

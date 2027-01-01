@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { Client, SandboxError } from "./client.ts";
+import { type Client, SandboxError } from "./client.ts";
 import { get } from "./fleet.ts";
 import type { CreateOptions, SandboxInfo } from "./sandbox.ts";
 
@@ -44,9 +44,9 @@ export interface Volume extends StorageItem {
   sizeGiB: number;
 }
 
-const storageKey = "Named volumes and disk images require a local Settings client key on macOS or Linux.";
+const storageKey = "Use a Settings key for volumes or a Settings or Fleet key for disk images.";
 
-function resource(value: string): string {
+export function resource(value: string): string {
   if (typeof value !== "string" || !/^[A-Za-z0-9_.-]{1,64}$/.test(value) || [".", "..", "search"].includes(value)) {
     throw new SandboxError("Invalid image or volume ID or name.");
   }
@@ -54,6 +54,12 @@ function resource(value: string): string {
 }
 
 export function checkCreate(client: Client, options: CreateOptions): void {
+  if (options.idempotencyKey !== undefined) {
+    if (!client.keyed) throw new SandboxError("idempotencyKey for image creation requires a Settings or Fleet key.");
+    if (typeof options.idempotencyKey !== "string" || !/^[!-~]{1,512}$/.test(options.idempotencyKey)) {
+      throw new SandboxError("Use 1 to 512 visible ASCII characters without spaces for idempotencyKey.");
+    }
+  }
   const { persistent, wakeOnRequest, onTimeout, onIdleTimeout, volumes, env, labels, user } = options;
   if (!client.keyed && [persistent, wakeOnRequest, onTimeout, onIdleTimeout, volumes, env, labels, user].some(v => v !== undefined)) {
     throw new SandboxError("For persistence, volumes, lifecycle settings, env, labels or user, set VMPAL_V1_API_URL and VMPAL_API_KEY.");
@@ -147,39 +153,38 @@ export async function capture(client: Client, path: string, name: string): Promi
   if (resource(name).startsWith("vmpal-image-")) throw new SandboxError("Invalid image name.");
   const result = await client.call<{ id: string }>("POST", path + "/images", { body: { name }, idleTimeoutMs: 600_000 });
   try {
-    return await lookup("images", result.id, image, client);
+    return await lookup(client, "images", result.id, image);
   } catch (cause) {
     throw new SandboxError("Captured image " + result.id + ", but could not read it.", cause instanceof SandboxError ? cause.status : 0, { cause });
   }
 }
 
-export async function createVolume(name: string, sizeGiB?: number): Promise<Volume> {
+export async function createVolume(client: Client, name: string, sizeGiB?: number): Promise<Volume> {
   if (resource(name).startsWith("vol_")) throw new SandboxError("Invalid volume name.");
   if (sizeGiB !== undefined && (!Number.isInteger(sizeGiB) || sizeGiB < 1 || sizeGiB > 512)) {
     throw new SandboxError("Volume size must be 1 to 512 GiB.");
   }
-  return volume(await storage().call("POST", "/volumes", { body: { name, size_gib: sizeGiB } }));
+  return volume(await storage(client).call("POST", "/volumes", { body: { name, size_gib: sizeGiB } }));
 }
 
-function storage(): Client {
-  const client = new Client();
+function storage(client: Client): Client {
   if (!client.keyed) throw new SandboxError(storageKey);
   return client;
 }
 
 type Kind = "volumes" | "images";
 
-export async function lookup<T, R>(kind: Kind, id: string, decode: (raw: T) => R, client = storage()): Promise<R> {
-  return decode(await client.call<T>("GET", "/" + kind + "/" + resource(id), { again: true }));
+export async function lookup<T, R>(client: Client, kind: Kind, id: string, decode: (raw: T) => R): Promise<R> {
+  return decode(await storage(client).call<T>("GET", "/" + kind + "/" + resource(id), { again: true }));
 }
 
-export async function remove(kind: Kind, id: string): Promise<void> {
+export async function remove(client: Client, kind: Kind, id: string): Promise<void> {
   // A deleted name can be reused. Never replay a deletion.
-  await storage().call("DELETE", "/" + kind + "/" + resource(id));
+  await storage(client).call("DELETE", "/" + kind + "/" + resource(id));
 }
 
-export async function list<T, R>(kind: Kind, decode: (raw: T) => R): Promise<R[]> {
-  const client = storage();
+export async function list<T, R>(client: Client, kind: Kind, decode: (raw: T) => R): Promise<R[]> {
+  storage(client);
   const seen = new Set<string>();
   const result: R[] = [];
   let cursor: string | null = null;

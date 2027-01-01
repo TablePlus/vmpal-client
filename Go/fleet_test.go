@@ -232,3 +232,43 @@ func TestToolboxTreeTransfer(t *testing.T) {
 		t.Fatalf("download: %q, %v, cleanups=%d, commands=%d", data, err, cleanups.Load(), commands.Load())
 	}
 }
+
+func TestSandboxUserAcrossEndpoints(t *testing.T) {
+	const native = `{"id":"box","state":"ready","user":{"uid":0,"gid":100},"platform":"linux/amd64"}`
+	const keyed = `{"id":"box","status":"running","user":"builder","image":{"name":"alpine"}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/sandboxes":
+			fmt.Fprint(w, "["+native+"]")
+		case "GET /sandboxes":
+			fmt.Fprint(w, `{"sandboxes":[`+keyed+`]}`)
+		case "POST /v1/sandboxes", "GET /v1/sandboxes/box":
+			fmt.Fprint(w, native)
+		case "POST /sandboxes", "GET /sandboxes/box":
+			fmt.Fprint(w, keyed)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	for _, tc := range []struct{ suffix, user string }{{"/v1", "0:100"}, {"", "builder"}} {
+		c := Client{URL: srv.URL + tc.suffix, Key: "client"}
+		box, err := c.Create(t.Context(), "alpine", &CreateOptions{Keep: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		connected, err := c.Connect(t.Context(), box.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := connected.Info(t.Context())
+		if err != nil || info.User != tc.user || info.State != "ready" {
+			t.Fatalf("unexpected sandbox info: %#v, %v", info, err)
+		}
+		items, err := c.List(t.Context())
+		if err != nil || len(items) != 1 || items[0].User != tc.user {
+			t.Fatalf("unexpected list: %#v, %v", items, err)
+		}
+	}
+}

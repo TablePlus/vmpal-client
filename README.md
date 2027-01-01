@@ -1,8 +1,28 @@
-# VMPal Agent Sandbox
+# VMPal SDKs
 
 Start a sandbox from a Linux image or [clone an existing VM](#clone-an-existing-vm) with its software already installed. Run commands, copy out results and delete the sandbox when you finish.
 
 [Download VMPal](https://vmpal.com/download) and use a version that supports sandboxes. The native clients have no third-party runtime dependencies.
+
+On macOS or Linux, [build a local image from a Dockerfile](docs/api.md#build-a-local-image) and start a sandbox from the resulting image ID. You can stream the build output and inspect recent attempts.
+
+[Run a test on multiple operating systems](docs/api.md#run-a-test-on-several-operating-systems), [build an image on Fleet](docs/api.md#build-on-a-fleet-computer) or [open a Web Terminal and request human help](docs/api.md#open-a-browser-terminal-or-ask-for-help).
+
+Give an agent [temporary MCP access](docs/mcp.md) to a Linux sandbox or a VM clone’s desktop. [Watch the desktop in Live View](docs/mcp.md#open-live-view) or [save a recording when a test fails](docs/api.md#save-a-recording-only-when-a-desktop-test-fails). These features work locally and through Fleet.
+
+See [Managing Agent Sandbox jobs](docs/advanced.md) to get a sandbox ID before startup finishes, find jobs, [stream live output](docs/advanced.md#follow-process-output-live), reconnect to shells, work with Git and files, or change network and secret access.
+
+## Run a command on a real computer
+
+[Set up a Fleet API token](docs/fleet.md) in **Account › AI Apps and API Tokens** and use **Copy Fleet UUID** on the computer. Pass the token explicitly to `FleetClient`. The sandbox client key only works with sandboxes.
+
+| SDK | Choose one of several computers named Build Mac | Run as the signed-in user |
+| --- | --- | --- |
+| [Python](Examples/Fleet/example.py) | `fleet.computer("Build Mac", fleet_uuid=id)` | `host.exec(["whoami"])` |
+| [JavaScript](Examples/Fleet/example.mjs) | `await fleet.computer("Build Mac", {fleetUUID: id})` | `await host.exec(["whoami"])` |
+| [Go](Examples/Fleet/main.go) | `fleet.Computer(ctx, "Build Mac", vmpal.FleetComputerOptions{FleetUUID: id})` | `host.Exec(ctx, []string{"whoami"}, nil)` |
+
+A read-only Fleet token can [list audit events](docs/fleet.md#read-fleet-audit-logs) by action. See [Fleet commands and scripts](docs/fleet.md) for setup, UUID lookup, scripts, timeouts and error handling. Host changes persist. Run untrusted code in a sandbox.
 
 ## Choose where to run
 
@@ -16,20 +36,32 @@ Select a target before starting your program. The [workspace CLI](#run-a-git-wor
 
 A Fleet client needs at least one assigned computer to create a sandbox. To assign one later, choose **Add Computer** on the client card. Confirm if prompted to turn on sandboxes. No client ID is required. **Rotate Key** immediately invalidates the old key. Copy the replacement once and update `VMPAL_API_KEY` in every program using this client.
 
-For a client key, set both variables in the calling process. Mixed or incomplete pairs are rejected. Keep the key out of source code, shell history, logs and the sandbox. If you use a private environment file, load it with your runner. The SDKs read the process environment.
+For a client key, set both variables in the calling process. The SDKs reject incomplete pairs and ignore Daytona settings. Keep the key out of source code, shell history, logs and the sandbox. If you use a private environment file, load it with your runner. The SDKs read the process environment.
 
-See the [connection guide](docs/api.md#connect) for migration from 0.1.0 and the separate [Daytona SDK examples](Examples/Daytona/) for existing Daytona programs.
+[Use two clients in one program](docs/api.md#use-local-and-fleet-together) to keep local and Fleet jobs separate. You can also [retry a create request](docs/api.md#retry-a-create-without-duplicating-the-sandbox), [run code with fresh variables](docs/api.md#run-code-with-fresh-variables) and [track or cancel transfers](docs/api.md#track-and-cancel-a-file-transfer).
+
+See [updating older programs](docs/api.md#updating-older-programs) for configuration changes. Existing Daytona programs can use the separate [Daytona SDK examples](Examples/Daytona/).
 
 ## Clone an existing VM
 
-SDK 0.3.0 can start a disposable copy of a **macOS, Windows or Linux guest**. The host must be a Mac running VMPal 0.163 or later. Your program can run on that Mac or connect to it through Fleet.
+The SDK can start a disposable copy of a **macOS, Windows or Linux guest**. Run it locally or through Fleet on a computer with the updated VMPal engine. macOS guests require a Mac.
+
+| Computer running VMPal | Before cloning |
+| --- | --- |
+| Mac | Use a macOS, Windows or Linux source. A live copy requires a VM that supports live snapshots. |
+| Linux | Open VMPal and enable KVM and vsock. Use a standalone VM disk. VMPal pauses a running source while copying it and then resumes it. |
+| Windows | Update VMPal Service and shut down the source VM first. Use a local library. For a Linux guest desktop, install `scrot` and `xdotool` in the guest. |
+
+**Linux guest on a Windows host.** Sign in to X11 on `:0`. Your agent can list windows, take screenshots, record the desktop and use the keyboard and pointer. Apps in this configuration do not expose individual buttons or text through the SDK. Use screen coordinates for clicks.
+
+Only Mac hosts can grant a VM clone access to specific domains or service credentials. Linux and Windows hosts keep VM clones offline. A Linux **image** sandbox can use the HTTPS gateway on any host.
 
 1. Choose a clean VM. **The clone can read the entire source disk**, including saved credentials and private files. Clones start offline. Shared folders, clipboard sharing and port forwarding stay disabled.
 2. Install VMPal Tools in the guest and make sure a user signs in automatically when the guest starts.
 3. In the source VM’s **Settings › AI Agents**, turn on **Allow agent control of this VM** and **Allow sandbox clones**. Shut down the VM unless it supports live cloning. A running source may pause briefly. Live snapshots with Apple’s Virtualization framework require an unlocked Mac. Use a shut-down source for unattended Fleet jobs.
-4. Start Containers on the host. For local discovery, leave both variables unset. For a local client or Fleet, [set the URL and matching key](#choose-where-to-run). Assign the Mac to the Fleet client first.
+4. Start Containers on the host. For local discovery on macOS or Linux, leave both variables unset. Windows needs a URL and key. For a local client or Fleet, [set the URL and matching key](#choose-where-to-run). Assign the computer to the Fleet client first.
 
-Pass the VM name, UUID or absolute path to the `.vmpal` folder on the Mac. Install SDK 0.3.0 [from this checkout](#development) to try the examples. Each runs `whoami` in the copy and deletes it, including when the command fails.
+Pass the VM name, UUID or absolute path to the `.vmpal` folder on the host. Install the SDK [from this checkout](#development) to try the examples. Each runs `whoami` in the copy and deletes it, including when the command fails.
 
 | SDK | Create a clone | Run from this checkout with the SDK installed |
 | --- | --- | --- |
@@ -37,7 +69,9 @@ Pass the VM name, UUID or absolute path to the `.vmpal` folder on the Mac. Insta
 | [JavaScript / TypeScript](Examples/VMPal/clone.mjs) | `await Sandbox.createFromVM("Dev Mac")` | `node Examples/VMPal/clone.mjs "Dev Mac"` |
 | [Go](Examples/VMPal/clone.go) | `client.CreateFromVM(ctx, "Dev Mac", nil)` | `(cd Go && go run ../Examples/VMPal/clone.go "Dev Mac")` |
 
-To choose between VMs with the same name, specify the **source library folder**. To put the clone on another disk, set the **destination library folder**. Both must be absolute paths registered with VMPal on the host. On Fleet, `computer` selects an assigned Mac by its unique display name or UUID. Omit it for local use. If you omit it on Fleet, exactly one connected, eligible Mac must match. When two Macs have the same VM, Fleet responds with HTTP 409. A clone always runs on the Mac that owns the source disk.
+Append `--desktop` after the VM name to wait for the display to settle and print its size, window count and number of accessible buttons. If a desktop step fails, the examples collect diagnostics before cleanup and print only the step history. Update VMPal on the host. To inspect controls, grant VMPal Tools accessibility access in the guest where supported.
+
+To choose between VMs with the same name, specify the **source library folder**. To put the clone on another disk, set the **destination library folder**. Both must be absolute paths registered with VMPal on the host. On Fleet, `computer` selects an assigned computer by its unique display name or UUID. Omit it for local use. If you omit it on Fleet, exactly one connected, eligible computer must match. When two computers have the same VM, Fleet responds with HTTP 409. A clone always runs on the computer that owns the source disk.
 
 ```python
 from vmpal import Sandbox
@@ -53,22 +87,24 @@ Use argument lists for commands. For Windows shell commands, pass `["cmd.exe", "
 
 ### Control the clone’s desktop
 
-For example, open Spotlight in a macOS clone and capture the search results. The input goes to the guest, so you can keep using your own mouse and keyboard.
+Update VMPal on the computer hosting the clone, whether you connect locally or through Fleet. This example opens Spotlight in a macOS clone and captures the search results. The input goes to the guest, so you can keep using your own mouse and keyboard.
 
 ```python
 from pathlib import Path
-from time import sleep
 from vmpal import Sandbox
 
 with Sandbox.create_from_vm("Dev Mac") as box:
     box.computer.press("cmd+space")
-    sleep(1)
+    box.computer.wait_for_idle()
     box.computer.type("Calculator")
-    sleep(1)
+    box.computer.wait_for_text("Calculator")
+    box.computer.wait_for_idle()
     Path("search.png").write_bytes(box.computer.screenshot())
 ```
 
-Use `box.computer.tree()` to find accessible controls on supported guests, then `box.computer.click(x, y)` to select one. See the [Computer Use methods for Python, TypeScript and Go](docs/api.md#computer-use).
+When an app takes time to load, use `ui = box.computer`, then `ui.fill("Project name", "Demo")` and `ui.smart_click("Save", role="button")`. VMPal verifies the text and waits for the button to become enabled. On failure, call `ui.capture_failure()` before deleting the clone. See [the three SDK examples](docs/api.md#wait-for-a-control-and-verify-input).
+
+Use `box.computer.find(name="Save", role="button")` to locate accessible controls. When there’s exactly one match, pass its `ref` to `box.computer.click_element(ref)` on the same handle. You can also [capture a cropped JPEG](docs/api.md#capture-a-smaller-image), [right-click or double-click](docs/api.md#use-the-pointer-and-keyboard), drag the pointer or hold keys. See the [Computer Use methods for Python, TypeScript and Go](docs/api.md#computer-use).
 
 ### Limit network access
 
@@ -187,7 +223,7 @@ func run() error {
 
 All three Linux image examples print `42`. The first run can take longer while VMPal downloads the image. These image sandboxes start offline. To enable internet access for an image, set `network="internet"` in Python, `{ network: "internet" }` in TypeScript or `&vmpal.CreateOptions{Network: "internet"}` in Go.
 
-Go SDK 0.3.0 supports `client.Create` and `client.CreateFromVM` with local discovery, a Settings client key or a Fleet client key. If you already use the Daytona SDK, see the [Daytona Go example](Examples/Daytona/main.go).
+The Go SDK supports `client.Create` and `client.CreateFromVM` with local discovery, a Settings client key or a Fleet client key. If you already use the Daytona SDK, see the [Daytona Go example](Examples/Daytona/main.go).
 
 <a id="javascript-and-go-image-tools"></a>
 
@@ -200,7 +236,7 @@ Set a local Settings or Fleet URL and its client key before creating the sandbox
 | Set a variable for new processes | `box.update_env({"STAGE": "test"})` | `await box.updateEnv({STAGE: "test"})` | `box.UpdateEnv(ctx, map[string]string{"STAGE": "test"}, nil)` |
 | Read Git history | `box.git.history("repo")` | `await box.git.history("repo")` | `box.Git().History(ctx, "repo")` |
 | Evaluate code | `box.run_code("6 * 7")` | `await box.runCode("6 * 7")` | `box.RunCode(ctx, "6 * 7", nil)` |
-| Open a terminal | `box.start_pty()` | `await box.startPTY()` | `box.StartPTY(ctx, nil)` |
+| Open a terminal | `box.pty.start()` | `await box.pty.start()` | `box.PTY().Start(ctx, nil)` |
 | Sample resource usage | `box.metrics()` | `await box.metrics()` | `box.Metrics(ctx)` |
 | Create with a persistent disk | `persistent=True` | `{persistent: true}` | `&vmpal.CreateOptions{Persistent: true}` |
 
@@ -208,7 +244,7 @@ Code execution defaults to Python. Use `boot` to start a stopped sandbox and `st
 
 Try [updating the environment and committing a file](docs/api.md#environment-updates-and-commits) with [Python](Examples/VMPal/git/example.py), [JavaScript](Examples/VMPal/git/example.mjs) or [Go](Examples/VMPal/git/main.go). Each example checks the new commit against Git history, then deletes its sandbox.
 
-The [SDK reference](docs/api.md#linux-image-tools) covers file batches, directory watches, Git, code sessions, previews and lifecycle controls in all three languages. [Disk forks](docs/api.md#persistent-disks-and-lifecycle) can run through Fleet. Saved images and disk volumes require a local Settings key on a Mac or Linux host.
+The [SDK reference](docs/api.md#linux-image-tools) covers file batches, directory watches, Git, code sessions, previews and lifecycle controls in all three languages. [Disk forks](docs/api.md#persistent-disks-and-lifecycle) can run through Fleet. Use local or Fleet keys for saved images. Use a local Settings key for disk volumes.
 
 ## Prepare sandboxes in advance
 
@@ -279,14 +315,13 @@ The export includes uncommitted edits and nonignored untracked files. Check the 
 
 - Add `--internet` before `--` to enable internet access for image jobs.
 - To use a local client key or Fleet, [set the URL and key](#choose-where-to-run), add `--client` before `--` and choose an image with `tar`. The CLI requires explicit permission before it sends your files to a configured endpoint.
-- To use the optional Daytona SDK for image jobs, install it with `python3 -m pip install --upgrade daytona` and pass `--daytona` before `--`. Set both `DAYTONA_V2_API_URL` and `DAYTONA_API_KEY` to the VMPal address and matching key. Leave the other URL and key pairs unset. The image needs `tar`.
 - On Mac, `--vm "CI Mac"` runs the job in a disposable clone with shared networking. Supply the VM's name, ID, or full `.vmpal` folder path in a registered VMPal library location.
 
 The Mac CLI places each clone beside its source. If the VM supports live snapshots, it can be running or paused. Save your work first. VMPal may pause a running VM temporarily and then resume it. The clone boots from a copy of the disk, including any saved credentials. For repeatable CI, use a clean, shut-down VM.
 
 ## Development
 
-To try SDK 0.3.0 from this checkout, run the commands for your language at the repository root. Use a Python virtual environment. The Go examples import the local module when you run them from `Go/`.
+To try the SDK from this checkout, run the commands for your language at the repository root. Use a Python virtual environment. The Go examples import the local module when you run them from `Go/`.
 
 ```sh
 python3 -m pip install ./Python

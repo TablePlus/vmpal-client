@@ -1,24 +1,25 @@
-"""VMPal's Daytona-compatible sandbox and toolbox APIs, on the configured origin."""
+"""VMPal's Settings and Fleet sandbox and toolbox APIs."""
 
 from __future__ import annotations
 
 import math
 import posixpath
 import re
+import threading
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import quote
 
 from . import _archive
-from ._client import CHUNK, Client, SandboxError
+from ._client import CHUNK, Client, SandboxError, Transfer
 
 
 def segment(identifier: str) -> str:
-    if not identifier or identifier in (".", "..") or "/" in identifier:
+    if not isinstance(identifier, str) or not identifier or identifier in (".", "..") or "/" in identifier:
         raise SandboxError("Invalid sandbox or process ID.")
     return quote(identifier, safe="")
 
@@ -105,14 +106,14 @@ def policy(client: Client, allow_domains: Sequence[str], secrets: Sequence[str],
 
 
 def create(client: Client, options: dict[str, Any], timeout: float, policy_fields: dict[str, Any],
-           extra: dict[str, Any]) -> dict[str, Any]:
+           extra: dict[str, Any], deadline: float, capacity_retry: float, retry_cancel: threading.Event | None) -> dict[str, Any]:
     if options["network"] not in ("off", "internet"):
         raise SandboxError('network must be "off" or "internet".')
     if not math.isfinite(timeout) or timeout <= 0:
         raise SandboxError("timeout must be positive.")
     body: dict[str, Any] = {
         **extra,
-        "image": options["image"], "wait_seconds": 0, "idempotency_key": uuid.uuid4().hex,
+        "image": options["image"], "wait_seconds": 0, "idempotency_key": options.get("idempotency_key") or uuid.uuid4().hex,
         "create_timeout_seconds": math.ceil(timeout),
         "lifecycle_policy": {**extra["lifecycle_policy"], "idle_expiry_seconds": options.get("idleSeconds", 1800),
                              "timeout_seconds": options.get("lifetimeSeconds", 43200)},
@@ -131,7 +132,7 @@ def create(client: Client, options: dict[str, Any], timeout: float, policy_field
         body["disk_mib"] = options["diskGB"] * 1024
     if "platform" in options:
         body["cpu_arch"] = options["platform"].removeprefix("linux/")
-    return info(client.call("POST", "/sandboxes", body=body, timeout=min(timeout, 60), again=True))
+    return info(client.submit_create("/sandboxes", body, deadline, capacity_retry, retry_cancel))
 
 
 def wait_ready(client: Client, path: str, left: float) -> dict[str, Any]:
@@ -190,13 +191,9 @@ class Process:
             if request.get(key) is not None:
                 body[key] = request[key]
         # Starting a process is not idempotent. Only log and status reads may be retried.
-        self.client = client
         query = {"waitMs": 0 if stdin else wait * 1000, "logs": "text"}
         response = client.call("POST", toolbox + "/processes", query, body)
-        self.path = toolbox + "/processes/" + segment(response["id"])
-        self.cancelled = False
-        self.cursor = "0"
-        self.id = response["id"]
+        self._bind(client, toolbox + "/processes", response["id"])
         page = response.pop("logs", None)
         self._terminal = response if response["state"] == "terminal" else None
         try:
@@ -211,6 +208,22 @@ class Process:
             with suppress(SandboxError):
                 self.cancel()
             raise
+
+    def _bind(self, client: Client, base: str, process_id: str) -> None:
+        self.client = client
+        self.path = base + "/" + segment(process_id)
+        self.cancelled = False
+        self.cursor = "0"
+        self.id = process_id
+
+    @classmethod
+    def connect(cls, client: Client, base: str, process_id: str) -> Process:
+        """Reuse the command reader without submitting another launch."""
+        process = cls.__new__(cls)
+        process._bind(client, base, process_id)
+        process._terminal = None
+        process.first = process._update({})
+        return process
 
     def _update(self, page: dict[str, Any]) -> dict[str, Any]:
         update: dict[str, Any] = {"jobId": self.id, "state": "running",
@@ -273,15 +286,23 @@ class Process:
                 raise
 
 
-def _tar(client: Client, toolbox: str, *args: str) -> None:
-    process = Process(client, toolbox, {"command": ["tar", *args], "cwd": "/", "timeoutSeconds": 600}, 25)
+def _tar(client: Client, toolbox: str, transfer: Transfer, *args: str) -> None:
+    transfer.check()
+    wait = 25 if transfer.cancel is None else 0
+    process = Process(client, toolbox, {"command": ["tar", *args], "cwd": "/", "timeoutSeconds": 600}, wait)
     answer = process.first
     errors = []
     while True:
         errors.extend(data for channel, data in answer["chunks"] if channel == "stderr")
         if answer["state"] != "running":
             break
-        answer = process.poll(True)
+        try:
+            transfer.check()
+            answer = process.poll(True)
+        except BaseException:
+            with suppress(SandboxError):
+                process.cancel()
+            raise
     if answer["state"] != "succeeded":
         raise SandboxError("Folder transfers need tar in the sandbox. " + "".join(errors)[-2000:])
 
@@ -296,7 +317,7 @@ def _temporary_archive(client: Client, toolbox: str) -> Iterator[str]:
             client.call("DELETE", toolbox + "/files", {"path": scratch}, again=True)
 
 
-def upload(client: Client, toolbox: str, item: Path, folder: str, name: str) -> None:
+def upload(client: Client, toolbox: str, item: Path, folder: str, name: str, transfer: Transfer) -> None:
     path = absolute(folder)
     upload_path = toolbox + "/files/upload"
     if name:
@@ -306,23 +327,25 @@ def upload(client: Client, toolbox: str, item: Path, folder: str, name: str) -> 
                     send(chunk)
 
         target = absolute(posixpath.join(path, name))
-        client.upload(upload_path, {"path": target, "atomic": "true"}, write, multipart=True)
+        client.upload(upload_path, {"path": target, "atomic": "true"}, write, multipart=True, transfer=transfer)
         client.call("POST", toolbox + "/files/permissions", {"path": target, "mode": f"{item.stat().st_mode & 0o777:04o}"})
     else:
         with _temporary_archive(client, toolbox) as scratch:
-            client.upload(upload_path, {"path": scratch, "atomic": "true"}, lambda send: _archive.pack(item, "", send), multipart=True)
+            client.upload(upload_path, {"path": scratch, "atomic": "true"}, lambda send: _archive.pack(item, "", send),
+                          multipart=True, transfer=transfer)
+            transfer.check()
             client.call("POST", toolbox + "/files/folder", {"path": path})
-            _tar(client, toolbox, "-xf", scratch, "-C", path)
+            _tar(client, toolbox, transfer, "-xf", scratch, "-C", path)
 
 
-def download(client: Client, toolbox: str, source: str, folder: Path) -> None:
+def download(client: Client, toolbox: str, source: str, folder: Path, transfer: Transfer) -> None:
     path = absolute(source)
     metadata = client.call("GET", toolbox + "/files/info", {"path": path}, again=True)
     download_path = toolbox + "/files/download"
     if not metadata["isDir"]:
         target = folder / "file"
-        with target.open("xb") as stream:
-            for chunk in client.download(download_path, {"path": path}):
+        with target.open("xb") as stream, closing(client.download(download_path, {"path": path}, transfer=transfer)) as chunks:
+            for chunk in chunks:
                 stream.write(chunk)
         if metadata.get("permissions"):
             target.chmod(int(metadata["permissions"], 8) & 0o777)
@@ -331,5 +354,6 @@ def download(client: Client, toolbox: str, source: str, folder: Path) -> None:
         if not name:
             raise SandboxError("Choose a folder inside the sandbox to download.")
         with _temporary_archive(client, toolbox) as scratch:
-            _tar(client, toolbox, "-cf", scratch, "-C", parent, "./" + name)
-            _archive.unpack(client.download(download_path, {"path": scratch}), folder)
+            _tar(client, toolbox, transfer, "-cf", scratch, "-C", parent, "./" + name)
+            with closing(client.download(download_path, {"path": scratch}, transfer=transfer)) as chunks:
+                _archive.unpack(chunks, folder)

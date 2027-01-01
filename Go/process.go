@@ -17,17 +17,8 @@ type toolboxProcess struct {
 	cancelled atomic.Bool
 }
 
-type processStatus struct {
-	ID, State, Reason, Signal string
-	ExitCode                  *int
-	StartedAt, ExitedAt       time.Time
-}
-
-type logPage struct {
-	Frames             []struct{ Channel, Data string }
-	NextCursor         string
-	EOF, TruncatedHead bool
-}
+type processStatus = ProcessInfo
+type logPage = ProcessLogs
 
 func hasStatus(err error, status int) bool {
 	var refusal *SandboxError

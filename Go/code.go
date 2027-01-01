@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -33,6 +34,7 @@ type CodeSession struct {
 type CodeOptions struct {
 	Language  string
 	SessionID string
+	Isolated  bool // Use a fresh interpreter for this call only. Cannot be combined with SessionID.
 	Cwd       string
 	Env       map[string]string
 	Timeout   time.Duration // defaults to ten minutes
@@ -109,6 +111,10 @@ func (s *Sandbox) CreateCodeSession(ctx context.Context, opts *CodeSessionOption
 	if err != nil {
 		return nil, err
 	}
+	return s.createCodeSession(ctx, body)
+}
+
+func (s *Sandbox) createCodeSession(ctx context.Context, body map[string]any) (*CodeSession, error) {
 	body["kernel"] = body["language"]
 	delete(body, "language")
 	var session CodeSession
@@ -145,14 +151,18 @@ func (s *Sandbox) DeleteCodeSession(ctx context.Context, id string) error {
 }
 
 // RunCode evaluates source in the selected interpreter. The default session
-// is shared between runs of the same language in this sandbox.
-func (s *Sandbox) RunCode(ctx context.Context, code string, opts *CodeOptions) (*CodeResult, error) {
+// is shared between runs of the same language in this sandbox. Isolated
+// starts a temporary interpreter and deletes it even if ctx is canceled.
+func (s *Sandbox) RunCode(ctx context.Context, code string, opts *CodeOptions) (result *CodeResult, err error) {
 	if err := s.codeToolbox(); err != nil {
 		return nil, err
 	}
 	var o CodeOptions
 	if opts != nil {
 		o = *opts
+	}
+	if o.Isolated && o.SessionID != "" {
+		return nil, errors.New("Isolated cannot be combined with SessionID")
 	}
 	body, err := codeSettings(o.Language, o.Cwd, o.Env, o.SessionID == "")
 	if err != nil {
@@ -164,6 +174,21 @@ func (s *Sandbox) RunCode(ctx context.Context, code string, opts *CodeOptions) (
 	timeout, err := toolboxTimeout(o.Timeout)
 	if err != nil {
 		return nil, err
+	}
+	if o.Isolated {
+		session, createErr := s.createCodeSession(ctx, body)
+		if createErr != nil {
+			return nil, createErr
+		}
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if cleanupErr := s.DeleteCodeSession(cleanup, session.ID); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("delete isolated code session: %w", cleanupErr))
+			}
+		}()
+		o.SessionID = session.ID
+		body = make(map[string]any)
 	}
 	body["kind"], body["code"], body["timeoutMs"] = "code", code, timeout
 	if o.SessionID != "" {
@@ -180,7 +205,7 @@ func (s *Sandbox) RunCode(ctx context.Context, code string, opts *CodeOptions) (
 		return nil, errors.New("invalid code process ID")
 	}
 	path += "/" + initial.ID
-	result := &CodeResult{SessionID: initial.SessionID, Outputs: []CodeOutput{}, Errors: []CodeError{}}
+	result = &CodeResult{SessionID: initial.SessionID, Outputs: []CodeOutput{}, Errors: []CodeError{}}
 	if err := result.collect(ctx, s.client, path); err != nil {
 		// Interrupt this run, never the shared interpreter or a later run.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)

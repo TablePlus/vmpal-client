@@ -12,7 +12,7 @@ from vmpal._client import Client
 
 class CodeTests(unittest.TestCase):
     def setUp(self):
-        self.client = Client("", ("http://127.0.0.1:1", "fake-key", True))
+        self.client = Client("", ("http://127.0.0.1:1", "fake-key"))
         self.box = Sandbox("box", _bound=self.client)
 
     def test_local_session_and_results(self):
@@ -43,7 +43,7 @@ class CodeTests(unittest.TestCase):
             server = Server(folder, handle, key="fake")
             try:
                 url = server.asked()[1]["url"].removesuffix("/v1")
-                box = Sandbox("box", _bound=Client("", (url, server.key, True)))
+                box = Sandbox("box", _bound=Client("", (url, server.key)))
                 session = box.create_code_session(language="typescript", cwd="src", env={"X": "1"})
                 self.assertIsInstance(session, CodeSession)
                 self.assertEqual(session.kernel_process_id, "k1")
@@ -95,9 +95,46 @@ class CodeTests(unittest.TestCase):
                 self.box.run_code("while True: pass", session_id="ctx_a")
             call.assert_called_with("POST", "/toolbox/box/processes/p/signals", body={"signal": "SIGINT"}, timeout=3)
 
+    def test_isolated_calls_create_distinct_sessions_and_delete_after_evaluation(self):
+        for kernel in ("python", "javascript", "typescript"):
+            session = {"id": "ctx_" + kernel, "kernel": kernel, "cwd": "/workspace/src", "active": True,
+                       "createdAt": "now", "kernelProcessId": "k", "processIds": []}
+            initial = {"id": "p", "sessionId": session["id"]}
+            logs = {"frames": [], "nextCursor": "1", "eof": True}
+            status = {"state": "terminal", "reason": "exited", "exitCode": 0}
+            options = {} if kernel == "python" else {"language": kernel}
+            with patch.object(Client, "call", side_effect=[session, initial, logs, status, {}]) as call:
+                result = self.box.run_code("1", isolated=True, cwd="src", env={"X": "1"}, timeout=2, **options)
+                self.assertTrue(result.ok)
+                self.assertEqual(result.session_id, session["id"])
+                self.assertEqual(call.call_args_list[0].args, ("POST", "/toolbox/box/sessions"))
+                self.assertEqual(call.call_args_list[0].kwargs["body"], {
+                    "kernel": kernel, "cwd": "/workspace/src", "env": {"X": "1"}})
+                self.assertEqual(call.call_args_list[1].kwargs["body"], {
+                    "kind": "code", "code": "1", "timeoutMs": 2000, "sessionId": session["id"]})
+                call.assert_called_with("DELETE", "/toolbox/box/sessions/" + session["id"])
+
+    def test_isolated_session_cleanup_after_submit_and_poll_errors(self):
+        session = {"id": "tmp", "kernel": "python", "cwd": "/workspace", "active": True,
+                   "createdAt": "now", "kernelProcessId": "k", "processIds": []}
+        process = {"id": "p", "sessionId": "tmp"}
+        cases = [([SandboxError("submit"), SandboxError("cleanup")], SandboxError, "submit"),
+                 ([process, KeyboardInterrupt(), {}, {}], KeyboardInterrupt, ""),
+                 ([{**process, "sessionId": "other"}, {}, {}], SandboxError, "different"),
+                 ([process, {"frames": [], "nextCursor": "0", "eof": True},
+                   {"state": "terminal", "reason": "exited", "exitCode": 0}, SandboxError("cleanup")], SandboxError, "cleanup")]
+        for events, kind, expected in cases:
+            with patch.object(Client, "call", side_effect=[session, *events]) as call:
+                with self.assertRaisesRegex(kind, expected):
+                    self.box.run_code("1", isolated=True)
+                call.assert_called_with("DELETE", "/toolbox/box/sessions/tmp")
+                self.assertEqual(sum(c.args[0] == "DELETE" for c in call.call_args_list), 1)
+
     def test_invalid_requests_never_reach_server(self):
         with patch.object(Client, "call") as call:
-            for options in ({"language": "ruby"}, {"cwd": "../"}, {"session_id": ""}, {"timeout": -1}):
+            for options in ({"language": "ruby"}, {"cwd": "../"}, {"session_id": ""}, {"timeout": -1},
+                            {"isolated": True, "session_id": "ctx"}, {"isolated": "true"},
+                            {"isolated": True, "language": ""}, {"isolated": True, "timeout": -1}):
                 with self.subTest(options=options), self.assertRaises(SandboxError):
                     self.box.run_code("1", **options)
             with self.assertRaises(SandboxError):

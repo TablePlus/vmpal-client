@@ -58,10 +58,58 @@ func (s *Sandbox) WriteFile(ctx context.Context, path string, data []byte) error
 	return s.put(ctx, "file", path, bytes.NewReader(data))
 }
 
+// TransferOptions configures Upload or Download. Cancel the operation through ctx.
+type TransferOptions struct {
+	// OnProgress runs synchronously with the cumulative payload bytes streamed.
+	// Counts include tar metadata for archives and exclude multipart framing.
+	// An empty payload reports zero once.
+	OnProgress func(int64)
+}
+
+type transferProgress struct {
+	ctx    context.Context
+	report func(int64)
+	total  int64
+}
+
+func newTransfer(ctx context.Context, options []TransferOptions) (*transferProgress, error) {
+	if len(options) > 1 {
+		return nil, errors.New("supply at most one TransferOptions")
+	}
+	p := &transferProgress{ctx: ctx}
+	if len(options) == 1 {
+		p.report = options[0].OnProgress
+	}
+	return p, ctx.Err()
+}
+
+// Count bytes as they pass through the upload pipe or download reader.
+func (p *transferProgress) Write(b []byte) (int, error) {
+	if err := p.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(b) > 0 && p.report != nil {
+		p.total += int64(len(b))
+		p.report(p.total)
+	}
+	return len(b), p.ctx.Err()
+}
+
+func (p *transferProgress) finish() error {
+	if p.total == 0 && p.report != nil && p.ctx.Err() == nil {
+		p.report(0)
+	}
+	return p.ctx.Err()
+}
+
 // Upload copies a directory's contents into destination (default /workspace).
 // A file keeps its name in /workspace or any destination ending with /.
 // Otherwise destination is the new file path.
-func (s *Sandbox) Upload(ctx context.Context, source, destination string) error {
+func (s *Sandbox) Upload(ctx context.Context, source, destination string, options ...TransferOptions) error {
+	progress, err := newTransfer(ctx, options)
+	if err != nil {
+		return err
+	}
 	if destination == "" {
 		destination = "/workspace"
 	}
@@ -95,32 +143,48 @@ func (s *Sandbox) Upload(ctx context.Context, source, destination string) error 
 		}
 	}
 	if s.toolbox != "" {
-		return s.uploadToolbox(ctx, item, folder, name, info)
+		return s.uploadToolbox(ctx, item, folder, name, info, progress)
 	}
-	return s.packAndPut(ctx, item, name, "archive", folder)
+	return s.streamUpload(ctx, "archive", folder, progress, func(w io.Writer) error {
+		return Pack(w, item, name)
+	})
 }
 
-func (s *Sandbox) packAndPut(ctx context.Context, item, name, resource, folder string) error {
+// Write on the caller's goroutine. net/http can read a request body even
+// after returning a refusal, but no callback may run after Upload returns.
+func (s *Sandbox) streamUpload(ctx context.Context, resource, target string, progress *transferProgress, write func(io.Writer) error) error {
 	reader, writer := io.Pipe()
+	defer writer.CloseWithError(io.ErrClosedPipe)
 	done := make(chan error, 1)
 	go func() {
-		err := Pack(writer, item, name)
-		writer.CloseWithError(err)
+		err := s.put(ctx, resource, target, reader)
+		reader.CloseWithError(err)
 		done <- err
 	}()
-	err := s.put(ctx, resource, folder, reader)
-	// A refusal can arrive before the server reads the request body.
-	reader.Close()
-	packErr := <-done
+	writeErr := write(io.MultiWriter(writer, progress))
+	if writeErr == nil {
+		writeErr = progress.finish()
+	}
+	writer.CloseWithError(writeErr)
+	err := <-done
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		return err
 	}
-	return packErr
+	return writeErr
 }
 
 // Download copies a file or directory to a local path. Existing directories
 // are merged, replacing matching files and leaving other children intact.
-func (s *Sandbox) Download(ctx context.Context, source, destination string) error {
+func (s *Sandbox) Download(ctx context.Context, source, destination string, options ...TransferOptions) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	progress, err := newTransfer(ctx, options)
+	if err != nil {
+		return err
+	}
 	target, err := filepath.Abs(destination)
 	if err != nil {
 		return err
@@ -134,9 +198,14 @@ func (s *Sandbox) Download(ctx context.Context, source, destination string) erro
 		return err
 	}
 	defer os.RemoveAll(staging)
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	if err := s.downloadTo(ctx, source, staging); err != nil {
+	err = s.downloadTo(ctx, source, staging, progress)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	if err := progress.finish(); err != nil {
 		return err
 	}
 	items, err := os.ReadDir(staging)

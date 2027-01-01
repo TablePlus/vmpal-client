@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { getEventListeners, once } from "node:events";
 import http from "node:http";
 import { test, type TestContext } from "node:test";
-import { Sandbox, SandboxError } from "../src/index.ts";
+import { AuthenticationError, BadRequestError, CapacityError, ConflictError, ForbiddenError, NotFoundError,
+  RateLimitError, RequestTimeoutError, Sandbox, SandboxError, ServiceUnavailableError } from "../src/index.ts";
 
 const vars = ["VMPAL_V1_API_URL", "VMPAL_API_KEY", "VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY", "DAYTONA_V2_API_URL", "DAYTONA_API_KEY"];
 const saved = vars.map(k => [k, process.env[k]] as const);
@@ -14,7 +15,7 @@ test.afterEach(() => {
 });
 
 type Call = { route: string; body: Record<string, any>; url: URL };
-async function helper(t: TestContext, prefix: string, handle: (call: Call) => unknown) {
+async function helper(t: TestContext, prefix: string, handle: (call: Call, response: http.ServerResponse) => unknown) {
   const calls: Call[] = [];
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url!, "http://localhost");
@@ -25,7 +26,7 @@ async function helper(t: TestContext, prefix: string, handle: (call: Call) => un
     const route = req.method + " " + url.pathname.slice(prefix.length);
     const body = data.length ? JSON.parse(Buffer.concat(data).toString()) : {};
     calls.push({ route, body, url });
-    const result = handle({ route, body, url });
+    const result = handle({ route, body, url }, res);
     if (result === undefined) res.writeHead(400).end(JSON.stringify({ message: "Unexpected " + route }));
     else if (result instanceof SandboxError) res.writeHead(result.status).end(JSON.stringify({ message: result.message }));
     else if (result !== null) res.end(JSON.stringify(result));
@@ -39,6 +40,85 @@ async function helper(t: TestContext, prefix: string, handle: (call: Call) => un
   process.env.VMPAL_API_KEY = "original";
   return calls;
 }
+
+const busy = { code: "LIMIT_EXCEEDED", message: "busy", trace_id: "trace-42", retryable: true };
+
+test("typed HTTP errors preserve status, trace ID and retry hints", async t => {
+  let status = 429;
+  let data: object = busy;
+  const calls = await helper(t, "", (_, res) => {
+    res.writeHead(status, { "Retry-After": new Date(Date.now() + 60000).toUTCString() }).end(JSON.stringify(data));
+    return null;
+  });
+  await assert.rejects(Sandbox.create("alpine"), error => {
+    assert(error instanceof CapacityError && error instanceof RateLimitError && error instanceof SandboxError);
+    assert.equal(error.status, 429);
+    assert.equal(error.code, busy.code);
+    assert.equal(error.traceId, busy.trace_id);
+    assert.equal(error.message, busy.message);
+    assert(error.retryable && error.retryAfter && error.retryAfter > 55);
+    return true;
+  });
+  assert.equal(calls.length, 1);
+  for (const [httpStatus, type] of [[400, BadRequestError], [401, AuthenticationError], [403, ForbiddenError],
+    [404, NotFoundError], [409, ConflictError], [504, RequestTimeoutError], [503, ServiceUnavailableError]] as const) {
+    status = httpStatus;
+    await assert.rejects(Sandbox.create("alpine", { capacityRetry: 2 }), type);
+  }
+  status = 429;
+  for (data of [{ code: "SANDBOX_CAPACITY_EXHAUSTED" },
+    { code: "LIMIT_EXCEEDED", message: "All sandbox slots are in use. Try again shortly." }]) {
+    await assert.rejects(Sandbox.create("alpine"), CapacityError);
+  }
+});
+
+test("capacity retries share a frozen payload, endpoint and key for Linux and clones", async t => {
+  for (const prefix of ["", "/v1/sandbox"]) {
+    let attempt = 0;
+    const env = { A: "initial" };
+    const calls = await helper(t, prefix, ({ route }, res) => {
+      if (++attempt % 2) {
+        env.A = "changed";
+        res.writeHead(429, { "Retry-After": "0" }).end(JSON.stringify(busy));
+        return null;
+      }
+      return route === "POST /sandboxes" ? { id: "x", status: "running" } : { id: "vm_x", state: "ready" };
+    });
+    assert.equal((await Sandbox.create("alpine", { capacityRetry: 1, env })).id, "x");
+    assert.equal((await Sandbox.createFromVM("Dev", { capacityRetry: 1 })).id, "vm_x");
+    assert.equal(calls.length, 4);
+    assert.equal(calls[0]!.body.env.A, "initial");
+    for (const i of [0, 2]) {
+      assert.ok(calls[i]!.body.idempotency_key);
+      assert.deepEqual(calls[i]!.body, calls[i + 1]!.body);
+      assert.equal(calls[i]!.body.capacityRetry, undefined);
+    }
+  }
+});
+
+test("capacity retries respect cancellation, permanent quotas, budget and timeout", async t => {
+  const abort = new AbortController();
+  let data: object = busy;
+  let wait = "3";
+  const calls = await helper(t, "/v1/sandbox", ({ route }, res) => {
+    res.writeHead(429, { "Retry-After": wait }).end(JSON.stringify(data));
+    if (route.endsWith("/from-vm")) setTimeout(() => abort.abort(), 25);
+    return null;
+  });
+  await assert.rejects(Sandbox.create("alpine", { capacityRetry: 1 }), { status: 429, retryAfter: 3 });
+  await assert.rejects(Sandbox.create("alpine", { capacityRetry: 10, timeout: 1 }), CapacityError);
+  await assert.rejects(Sandbox.createFromVM("Dev", { capacityRetry: 10, signal: abort.signal }), { name: "AbortError" });
+  assert.equal(getEventListeners(abort.signal, "abort").length, 0);
+  wait = "0";
+  for (data of [{ ...busy, retryable: false }, { ...busy, retryable: "true" }, { ...busy, code: "PLAN_QUOTA" },
+    { code: "LIMIT_EXCEEDED", message: "quota" }]) {
+    await assert.rejects(Sandbox.create("alpine", { capacityRetry: 1 }), { name: "RateLimitError", retryable: false });
+  }
+  await assert.rejects(Sandbox.createFromVM("Dev", { capacityRetry: -1 }), /capacityRetry/);
+  clear();
+  await assert.rejects(Sandbox.create("alpine", { capacityRetry: 1 }), /Settings/);
+  assert.equal(calls.length, 7);
+});
 
 test("persistent Linux lifecycle works on Settings and Fleet, and keeps the original key", async t => {
   for (const prefix of ["", "/v1/sandbox"]) {
@@ -233,4 +313,95 @@ test("native and VM handles fail clearly without mutating a disk", async t => {
   await assert.rejects(clone.fork(), /Linux image/);
   await assert.rejects(clone.captureImage("test"), /Linux image/);
   assert.equal(calls.length, 1);
+});
+
+test("deferred creation, state waits and filtered pages on Settings and Fleet", async t => {
+  for (const prefix of ["", "/v1/sandbox"]) {
+    const starting = { id: "a", status: "booting" };
+    const ready = { id: "a", status: "running" };
+    const vm = { id: "vm_b", class: "vm", state: "ready" };
+    let state = ready;
+    const calls = await helper(t, prefix, ({ route }) => {
+      switch (route) {
+        case "POST /sandboxes": return starting;
+        case "POST /sandboxes/from-vm": return { ...vm, state: "creating" };
+        case "GET /sandboxes/vm_b": return vm;
+        case "GET /sandboxes/a": return state;
+        case "GET /sandboxes/batch-wait": return { sandboxes: [vm, starting] };
+        case "GET /sandboxes/search": return { sandboxes: [ready], total: 3, total_relation: "eq", next_cursor: "b" };
+      }
+    });
+    const box = await Sandbox.create("alpine", { wait: false });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.body.wait, undefined);
+    assert.equal((await box.wait()).state, "ready");
+    assert.equal(calls.at(-1)!.url.searchParams.get("wait"), "running");
+    const clone = await Sandbox.createFromVM("Dev", { wait: false });
+    assert.equal(calls.length, 3);
+    assert.equal((await clone.wait()).id, vm.id);
+    const batch = await Sandbox.batchWait(["a", "missing", vm.id], { timeout: 2 });
+    assert.deepEqual(batch.map(s => s.state), ["creating", "ready"]);
+    assert.deepEqual(Object.fromEntries(calls.at(-1)!.url.searchParams), { ids: "a,missing,vm_b", wait: "running", timeout_ms: "2000" });
+    const page = await Sandbox.search({ q: "ci", labels: { job: "a&b" }, persistent: false, classes: "linux",
+      status: ["ready", "creating"], sort: "name", order: "asc", limit: 1, cursor: "a" });
+    assert.equal(page.nextCursor, "b");
+    assert.equal(page.total, 3);
+    assert.equal(page.sandboxes[0]!.state, "ready");
+    assert.deepEqual(Object.fromEntries(calls.at(-1)!.url.searchParams), { q: "ci", labels: '{"job":"a&b"}', persistent: "false",
+      class: "linux", status: "running,queued,pending,assigned,booting", sort: "name", order: "asc", limit: "1", cursor: "a" });
+    state = { id: "a", status: "failed" };
+    await assert.rejects(box.wait(), /failed/);
+    state = { id: "b", status: "running" };
+    await assert.rejects(box.wait(), /different/);
+    await assert.rejects(box.wait({ signal: AbortSignal.abort() }), /abort/i);
+    assert.ok(!calls.some(c => c.route.startsWith("DELETE")));
+  }
+});
+
+test("lazy search keeps filters and client, handles repeated names and stops on cycles", async t => {
+  for (const prefix of ["", "/v1/sandbox"]) {
+    const a = { id: "a", status: "running", name: "CI & Test" };
+    const vm = { id: "vm_b", state: "ready", class: "vm", name: a.name };
+    const calls = await helper(t, prefix, ({ route, url }) => {
+      assert.equal(route, "GET /sandboxes/search");
+      const q = url.searchParams;
+      if (q.get("name") === "missing") return { sandboxes: [] };
+      if (q.has("name")) {
+        assert.equal(q.get("name"), a.name);
+        return q.has("cursor")
+          ? { sandboxes: [vm, { ...a, id: "other", name: "ci & test" }] }
+          : { sandboxes: [a, { ...a, id: "gone", status: "deleting" }], next_cursor: "next" };
+      }
+      if (q.get("cursor") === "loop") return { sandboxes: [], next_cursor: "loop" };
+      assert.equal(q.get("labels"), '{"job":"build"}');
+      assert.equal(q.get("status"), "running");
+      assert.equal(q.get("limit"), "1");
+      if (q.get("cursor") === "start") return { sandboxes: [a], next_cursor: "C+/=" };
+      assert.equal(q.get("cursor"), "C+/=");
+      return { sandboxes: [vm], next_cursor: null };
+    });
+    const labels = { job: "build" };
+    const rows = Sandbox.searchAll({ labels, status: "ready", cursor: "start", limit: 1 });
+    assert.equal(calls.length, 0);
+    labels.job = "changed";
+    process.env.VMPAL_API_KEY = "changed";
+    assert.equal((await rows.next()).value.id, "a");
+    assert.equal(calls.length, 1);
+    assert.equal((await rows.next()).value.id, vm.id);
+    assert.ok((await rows.next()).done);
+    process.env.VMPAL_API_KEY = "original";
+    assert.deepEqual((await Sandbox.findByName(a.name)).map(s => s.id), ["a", vm.id]);
+    assert.deepEqual(await Sandbox.findByName("missing"), []);
+    await assert.rejects(Sandbox.findByName(" "), /blank/);
+    await assert.rejects(Sandbox.searchAll({ cursor: "loop" }).next(), /cursor/);
+    await assert.rejects(Sandbox.searchAll({ signal: AbortSignal.abort() }).next(), /abort/i);
+    assert.equal(calls.length, 6);
+  }
+});
+
+test("invalid filters, batch IDs and timeouts fail locally", async () => {
+  for (const ids of [[], ["a", "a"], ["a,b"], ["../z"], Array.from({ length: 201 }, (_, i) => String(i))])
+    await assert.rejects(Sandbox.batchWait(ids), /ID/);
+  await assert.rejects(Sandbox.batchWait(["a"], { timeout: Infinity }), /timeout/);
+  await assert.rejects(Sandbox.search({ limit: 201 }), /Limit/);
 });

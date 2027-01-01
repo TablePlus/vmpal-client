@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import fs from "node:fs/promises";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
-import { Sandbox, SandboxError, SandboxPool, type CloneOptions, type GitCommit, type GitCommitResult } from "../src/index.ts";
+import { Sandbox, SandboxClient, SandboxError, SandboxPool, type SandboxClientOptions, type CloneOptions, type GitCommit, type GitCommitResult } from "../src/index.ts";
 
 const fixture = fileURLToPath(new URL("../package.json", import.meta.url));
 const variables = ["VMPAL_V1_API_URL", "VMPAL_API_KEY", "VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY",
@@ -43,14 +46,32 @@ async function host(t: TestContext, handle: (call: Call) => unknown, prefix = ""
   t.after(() => { server.close(); });
   const address = server.address();
   assert(address && typeof address === "object");
+  const url = "http://127.0.0.1:" + address.port + prefix;
+  let socket: string | undefined;
+  if (prefix === "/v1") {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vp-"));
+    socket = path.join(dir, "test.sock");
+    const engine = http.createServer((req, res) => {
+      assert.equal(req.method + " " + req.url, "POST /_vmpal/sandbox-api");
+      assert.equal(req.headers.authorization, undefined);
+      res.end(JSON.stringify({ api: 1, url, key }));
+    });
+    engine.listen(socket);
+    await once(engine, "listening");
+    t.after(async () => { engine.close(); await fs.rm(dir, { recursive: true, force: true }); });
+  }
   const use = () => {
     clear();
-    const native = prefix === "/v1";
-    process.env[native ? "VMPAL_SANDBOX_URL" : "VMPAL_V1_API_URL"] = "http://127.0.0.1:" + address.port + prefix;
-    process.env[native ? "VMPAL_SANDBOX_KEY" : "VMPAL_API_KEY"] = key;
+    if (socket) process.env.VMPAL_SANDBOX_SOCKET = socket;
+    else {
+      process.env.VMPAL_V1_API_URL = url;
+      process.env.VMPAL_API_KEY = key;
+    }
   };
-  return { key, use, calls };
+  return { key, use, calls, url, socket };
 }
+
+const unix = { skip: process.platform === "win32" };
 
 test("preview links stay private by default and metrics use the pinned toolbox", async t => {
   const endpoint = { port: 8000, url: "http://localhost/", public: false, created_at: "2026-11-01T12:34:00Z" };
@@ -183,7 +204,7 @@ test("VM desktop, commands and default single-file archive upload keep the origi
   await box.delete();
 });
 
-test("native holds, info and unused pool cleanup stay native after switching to Fleet", async t => {
+test("native holds, info and unused pool cleanup stay native after switching to Fleet", unix, async t => {
   const native = await host(t, ({ route }) => {
     if (route === "POST /sandboxes" || route === "GET /sandboxes/box") return { id: "box", state: "ready" };
     if (route === "GET /sandboxes/box/hold") return Buffer.from("ended");
@@ -275,7 +296,7 @@ test("environment and Git validation rejects invalid input before making changes
 });
 
 test("native connections and VM clones reject toolbox Git changes and environment overrides", async t => {
-  for (const prefix of ["/v1", "/v1/sandbox"]) {
+  for (const prefix of unix.skip ? ["/v1/sandbox"] : ["/v1", "/v1/sandbox"]) {
     const api = await host(t, () => prefix === "/v1" ? { id: "box", state: "ready" } : { id: "vm_box", class: "vm", state: "ready" }, prefix);
     api.use();
     const b = await Sandbox.connect(prefix === "/v1" ? "box" : "vm_box");
@@ -309,4 +330,225 @@ test("Git rejects incomplete commit and history replies", async t => {
   const b = await Sandbox.connect("box");
   await assert.rejects(b.git.commit("repo", "test", { author: "Developer", email: "dev@example.com" }), /history before retrying/);
   await assert.rejects(b.git.history("repo"), /Invalid Git history/);
+});
+
+test("early native creation retains the original connection and uses native wait", unix, async t => {
+  const native = await host(t, ({ route, data, url }) => {
+    if (route === "POST /sandboxes") {
+      const request = JSON.parse(data.toString());
+      assert.equal(request.hold, true);
+      assert.equal(request.wait, undefined);
+      return { id: "box", state: "creating" };
+    }
+    if (route === "GET /sandboxes/box/hold") return Buffer.from("ended");
+    if (route === "GET /sandboxes/box") {
+      assert.equal(url.searchParams.get("wait"), "25");
+      return { id: "box", state: "ready" };
+    }
+    if (route === "DELETE /sandboxes/box") return {};
+  }, "/v1");
+  native.use();
+  const box = await Sandbox.create("alpine", { wait: false });
+  clear();
+  try {
+    assert.ok(!native.calls.some(c => c.route === "GET /sandboxes/box"));
+    assert.equal((await box.wait()).state, "ready");
+    assert.ok(native.calls.some(c => c.route === "GET /sandboxes/box/hold"));
+  } finally {
+    await box.delete();
+  }
+});
+
+test("explicit clients isolate overlapping IDs, original credentials, helpers and pool refills", async t => {
+  const targets = await Promise.all(["alpha", "beta"].map(async name => {
+    let count = 0;
+    const row = { ...image, name };
+    const api = await host(t, ({ route }) => {
+      switch (route) {
+        case "POST /sandboxes": return { ...row, id: "box" + ++count };
+        case "GET /sandboxes/box":
+        case "GET /sandboxes/box1":
+        case "GET /sandboxes/box2": return { ...row, id: route.split("/").at(-1) };
+        case "GET /sandboxes":
+        case "GET /sandboxes/search":
+        case "GET /sandboxes/batch-wait": return { sandboxes: [row], total: 1, total_relation: "eq" };
+        case "GET /volumes": return { volumes: [{ id: "v1", name }] };
+        case "GET /images": return { images: [{ id: "i1", name }] };
+        case "GET /api-keys/current": return { id: name, context: {} };
+        case "GET /secrets": return { secrets: [{ name }] };
+        case "GET /toolbox/box/files/download": return Buffer.from(name);
+        case "DELETE /sandboxes/box":
+        case "DELETE /sandboxes/box1":
+        case "DELETE /sandboxes/box2": return {};
+      }
+    }, name === "alpha" ? "" : "/v1/sandbox");
+    const options = { url: api.url, apiKey: api.key };
+    const client = new SandboxClient(options);
+    options.url = "http://127.0.0.1:1";
+    options.apiKey = "changed";
+    return { name, client, api };
+  }));
+  process.env.VMPAL_API_KEY = "incomplete";
+  await Promise.all(targets.map(async ({ name, client, api }) => {
+    const [box, list, page, found, batch, key, volumes, images, pool] = await Promise.all([
+      client.connect("box"), client.list(), client.search(), client.findByName(name), client.batchWait(["box"]),
+      client.currentApiKey(), client.listVolumes(), client.listImages(), SandboxPool.create(() => client.create("alpine")),
+    ]);
+    try {
+      assert.equal(await box.files.readText("out"), name);
+      assert.equal((await box.info()).name, name);
+      for (const rows of [list, page.sandboxes, found, batch, volumes, images]) assert.equal(rows[0]!.name, name);
+      assert.equal(key.id, name);
+      if (name === "alpha") assert.equal((await client.listProjectSecrets())[0]!.name, name);
+      else await assert.rejects(client.listProjectSecrets(), /local Settings/);
+      const warm = await pool.acquire();
+      assert.equal((await warm.info()).name, name);
+      await warm.delete();
+      assert.ok(!inspect([client, box], { showHidden: true, depth: null }).includes(api.key));
+      assert.ok(!JSON.stringify([client, box]).includes(api.key));
+    } finally {
+      await box.delete();
+      await pool.close();
+    }
+    assert.deepEqual(api.calls.filter(c => c.route.startsWith("DELETE")).map(c => c.route).sort(),
+      ["DELETE /sandboxes/box", "DELETE /sandboxes/box1", "DELETE /sandboxes/box2"]);
+  }));
+  assert.equal(process.env.VMPAL_API_KEY, "incomplete");
+  assert.equal(process.env.VMPAL_V1_API_URL, undefined);
+});
+
+test("native clients isolate discovery and VM clone keys and ignore Daytona variables", unix, async t => {
+  const uuid = "2b392b65-9d81-4acb-a1f4-168f3d9cc2b1";
+  const hosts = await Promise.all(["one", "two"].map(name => host(t, ({ route, data }) => {
+    if (route === "GET /sandboxes") return [{ id: name, state: "ready" }];
+    if (route === "POST /sandboxes/from-vm") {
+      assert.equal(JSON.parse(data.toString()).idempotency_key, uuid);
+      return { id: "vm_" + name, state: "ready" };
+    }
+  }, "/v1")));
+  process.env.DAYTONA_API_KEY = "foreign";
+  process.env.DAYTONA_V2_API_URL = "http://127.0.0.1:1";
+  process.env.VMPAL_SANDBOX_SOCKET = hosts[0]!.socket!;
+  assert.equal((await Sandbox.list())[0]!.id, "one");
+  const clients = [new SandboxClient(), new SandboxClient({ socket: hosts[1]!.socket! })];
+  process.env.VMPAL_SANDBOX_SOCKET = "/invalid";
+  process.env.VMPAL_API_KEY = "incomplete";
+  await Promise.all(clients.map(async (client, i) => {
+    const name = i ? "two" : "one";
+    assert.equal((await client.list())[0]!.id, name);
+    const clone = await client.createFromVM("test", { idempotencyKey: uuid });
+    assert.equal(clone.id, "vm_" + name);
+    await assert.rejects(client.create("image", { idempotencyKey: "one" }), /Settings or Fleet/);
+    assert.equal(hosts[i]!.calls.filter(r => r.route === "POST /sandboxes").length, 0);
+  }));
+});
+
+test("removed variables never supply credentials and only a complete modern pair wins", async t => {
+  const api = await host(t, () => ({ sandboxes: [image] }));
+  process.env.VMPAL_SANDBOX_KEY = "retired-key";
+  await assert.rejects(Sandbox.list(), /VMPAL_V1_API_URL and VMPAL_API_KEY/);
+  process.env.VMPAL_SANDBOX_URL = api.url;
+  await assert.rejects(Sandbox.list(), /VMPAL_V1_API_URL and VMPAL_API_KEY/);
+  process.env.VMPAL_V1_API_URL = api.url;
+  await assert.rejects(Sandbox.list(), /together/);
+  process.env.VMPAL_API_KEY = api.key;
+  process.env.DAYTONA_API_KEY = "foreign";
+  process.env.DAYTONA_V2_API_URL = "http://127.0.0.1:1";
+  const pinned = new SandboxClient();
+  assert.equal((await Sandbox.list())[0]?.id, "box");
+  clear();
+  assert.equal((await pinned.list())[0]?.id, "box");
+  assert.equal(api.calls.length, 2);
+});
+
+test("invalid explicit options fail before discovery and never expose credentials", () => {
+  const apiKey = "never-print";
+  const url = "http://127.0.0.1";
+  for (const options of [null, {}, { apiKey }, { url }, { url, apiKey: "" }, { url, apiKey: " " },
+    { url, apiKey: apiKey + "\n" }, { url: "https://" + apiKey + "@example.test", apiKey },
+    { url: url + "?key=" + apiKey, apiKey }, { url, apiKey, socket: "/tmp/socket" },
+    { socket: "relative" }, { socket: "" }, { socket: "/tmp\0" }, { url, apiKey, typo: true }]) {
+    assert.throws(() => new SandboxClient(options as SandboxClientOptions), error => {
+      assert(error instanceof SandboxError);
+      assert(!inspect(error, { showHidden: true, depth: null }).includes(apiKey));
+      return true;
+    });
+  }
+});
+
+test("explicit idempotency keys survive retries, reject invalid input and preserve random defaults", async t => {
+  const api = await host(t, ({ route }) => {
+    if (api.calls.length === 1) return dropConnection;
+    return route.endsWith("/from-vm") ? { id: "vm_x", state: "ready" } : image;
+  });
+  const client = new SandboxClient({ url: api.url, apiKey: api.key });
+  const uuid = "2B392B65-9D81-4ACB-A1F4-168F3D9CC2B1";
+  for (const bad of ["", "x".repeat(513), "é", "\n", "a b", "end\t", "hello\x7f", 42, null]) {
+    await assert.rejects(client.create("image", { idempotencyKey: bad as string }), /idempotencyKey/);
+    await assert.rejects(client.createFromVM("vm", { idempotencyKey: bad as string }), /UUID/);
+  }
+  await assert.rejects(client.createFromVM("vm", { idempotencyKey: "abc" }), /UUID/);
+  assert.equal(api.calls.length, 0);
+  const idempotencyKey = "!".repeat(511) + "~";
+  await client.create("image", { idempotencyKey });
+  await client.createFromVM("vm", { idempotencyKey: uuid });
+  await client.create("image");
+  await client.create("image");
+  const keys = api.calls.map(c => JSON.parse(c.data.toString()).idempotency_key);
+  assert.deepEqual(keys.slice(0, 3), [idempotencyKey, idempotencyKey, uuid]);
+  assert.match(keys[3], /^[a-f0-9-]{36}$/);
+  assert.notEqual(keys[3], keys[4]);
+});
+
+test("Fleet matrix keeps target order, VM selectors, nonzero exits and cleanup", async t => {
+  const fleet = await host(t, ({route, data}) => {
+    if (route === "POST /sandboxes/from-vm") {
+      const {vm} = JSON.parse(data.toString());
+      return { id: "vm_" + vm, state: "ready", class: "vm" };
+    }
+    if (route.endsWith("/exec")) {
+      const failed = JSON.parse(data.toString()).command[0] === "cmd.exe";
+      return { jobId: "job", state: failed ? "failed" : "succeeded", exitCode: failed ? 7 : 0 };
+    }
+    if (route.startsWith("DELETE ")) return {};
+  }, "/v1/sandbox");
+  fleet.use();
+  await assert.rejects(Sandbox.runMatrix(["id"], [{name:"a", vm:"mac"}, {name:"a", image:"linux"}]));
+  assert.equal(fleet.calls.length, 0);
+  const rows = await Sandbox.runMatrix(["uname"], [
+    { name: "macOS", vm: "mac", computer: "Build Mac" },
+    { name: "Windows", vm: "win", command: ["cmd.exe", "/c", "exit 7"] },
+  ]);
+  assert.deepEqual(rows.map(row => [row.name, row.ok, row.result?.exitCode]), [["macOS",true,0],["Windows",false,7]]);
+  assert.equal(fleet.calls.filter(call => call.route.startsWith("DELETE ")).length, 2);
+  assert(fleet.calls.some(call => call.route.endsWith("/from-vm") && JSON.parse(call.data.toString()).computer === "Build Mac"));
+});
+
+test("Fleet build requires explicit name and network off before uploading", async t => {
+  const id = "vmpal-image-12345678-1234-1234-1234-123456789abc";
+  const fleet = await host(t, () => ({ id, status: "ready", logs: "COPY\n" }), "/v1/sandbox");
+  fleet.use();
+  const file = "FROM alpine\nCOPY marker /marker";
+  await assert.rejects(Sandbox.buildImage(file));
+  await assert.rejects(Sandbox.buildImage(file, { fleetName: "ci", network: "internet" }));
+  assert.equal(fleet.calls.length, 0);
+  const image = await Sandbox.buildImage(file, { fleetName: "ci", files: {marker:"file-data"} });
+  assert.equal(image.imageID, id);
+  assert.equal(fleet.calls[0]!.route, "POST /images/build");
+  assert.equal(fleet.calls[0]!.url.searchParams.get("name"), "ci");
+  assert(fleet.calls[0]!.data.includes("file-data"));
+});
+
+test("static matrix pins the same client across queued jobs", async t => {
+  const other = await host(t, () => undefined, "/v1/sandbox");
+  const first = await host(t, ({route, data}) => {
+    other.use();
+    if (route.endsWith("/from-vm")) return { id: "vm_" + JSON.parse(data.toString()).vm, state: "ready", class: "vm" };
+    if (route.endsWith("/exec")) return { jobId: "job", state: "succeeded", exitCode: 0 };
+    if (route.startsWith("DELETE ")) return {};
+  }, "/v1/sandbox");
+  first.use();
+  const rows = await Sandbox.runMatrix(["id"], [{name:"a", vm:"mac"}, {name:"b", vm:"mac2"}], { parallelism:1 });
+  assert.equal(other.calls.length, 0);
+  assert(rows.every(row => row.ok));
 });

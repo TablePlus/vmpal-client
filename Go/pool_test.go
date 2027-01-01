@@ -145,6 +145,54 @@ func TestPoolConcurrentOwnership(t *testing.T) {
 	}
 }
 
+func TestConcurrentClientPools(t *testing.T) {
+	// Both hosts use the same sandbox IDs. Refills, checks and cleanup must
+	// use the credentials and route of the factory's explicit client.
+	for label, prefix := range map[string]string{"settings": "", "fleet": "/v1/sandbox"} {
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			var creates, deletes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+label {
+					t.Error("wrong client credential")
+				}
+				switch r.Method + " " + r.URL.Path {
+				case "POST " + prefix + "/sandboxes":
+					fmt.Fprintf(w, `{"id":"box%d","status":"running"}`, creates.Add(1))
+				case "GET " + prefix + "/sandboxes/box1":
+					fmt.Fprint(w, `{"id":"box1","status":"running"}`)
+				case "DELETE " + prefix + "/sandboxes/box1", "DELETE " + prefix + "/sandboxes/box2":
+					deletes.Add(1)
+					w.WriteHeader(204)
+				default:
+					t.Error("unexpected pool request", r.Method, r.URL)
+					w.WriteHeader(400)
+				}
+			}))
+			defer server.Close()
+			c := &Client{URL: server.URL + prefix, Key: label}
+			pool, err := NewPool(t.Context(), 1, func(ctx context.Context) (*Sandbox, error) {
+				return c.Create(ctx, "alpine", nil)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close(t.Context())
+			box, err := pool.Acquire(t.Context())
+			if err != nil || box.client.URL != c.URL || box.client.Key != c.Key {
+				t.Fatal("acquired from wrong client", err)
+			}
+			awaitPool(t, func() bool { return pool.Stats().Ready == 1 })
+			if err := pool.Close(t.Context()); err != nil || creates.Load() != 2 || deletes.Load() != 1 {
+				t.Fatal("pool refill or cleanup failed", err)
+			}
+			if err := box.Delete(t.Context()); err != nil || deletes.Load() != 2 {
+				t.Fatal("caller cleanup failed", err)
+			}
+		})
+	}
+}
+
 func TestPoolWarmupAndRefillFailures(t *testing.T) {
 	h := newPoolHost(t, nil)
 	ctx := t.Context()

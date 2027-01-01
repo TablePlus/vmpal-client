@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -214,11 +215,48 @@ func TestListClientImagesAndClones(t *testing.T) {
 	}
 }
 
+func TestClientEnvironmentSelection(t *testing.T) {
+	for _, name := range []string{"VMPAL_V1_API_URL", "VMPAL_API_KEY", "VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY"} {
+		t.Setenv(name, "")
+	}
+	socket := filepath.Join(t.TempDir(), "docker.sock")
+	t.Setenv("VMPAL_SANDBOX_SOCKET", socket)
+	t.Setenv("DAYTONA_V2_API_URL", "https://unrelated.invalid")
+	t.Setenv("DAYTONA_API_KEY", "unrelated")
+	var c Client
+	local, err := c.configured()
+	if err != nil || local.Socket != socket || local.keyed {
+		t.Fatal("unrelated environment replaced discovery", err)
+	}
+	for _, old := range [][2]string{{"https://old.invalid", ""}, {"", "obsolete"}, {"https://old.invalid", "obsolete"}} {
+		t.Setenv("VMPAL_SANDBOX_URL", old[0])
+		t.Setenv("VMPAL_SANDBOX_KEY", old[1])
+		if _, err := c.configured(); err == nil || !strings.Contains(err.Error(), "VMPAL_V1_API_URL") ||
+			!strings.Contains(err.Error(), "VMPAL_API_KEY") || !strings.Contains(err.Error(), "VMPAL_SANDBOX_SOCKET") ||
+			strings.Contains(err.Error(), "obsolete") {
+			t.Fatalf("expected a migration hint without credentials, got %v", err)
+		}
+	}
+	t.Setenv("VMPAL_V1_API_URL", "https://modern.invalid/v1/")
+	if _, err := c.configured(); err == nil {
+		t.Fatal("paired a modern URL with an obsolete key")
+	}
+	t.Setenv("VMPAL_API_KEY", "modern")
+	client, err := c.configured()
+	if err != nil || !client.keyed || client.Key != "modern" || client.URL != "https://modern.invalid/v1" {
+		t.Fatal("modern credentials should win", err)
+	}
+	pinned, err := client.configured()
+	if err != nil || !pinned.keyed || pinned.URL != client.URL || pinned.Key != client.Key {
+		t.Fatal("resolved client changed API or credentials", err)
+	}
+}
+
 func TestHandleKeepsDiscoverySocket(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("native discovery uses a Unix-domain socket")
 	}
-	for _, name := range []string{"VMPAL_V1_API_URL", "VMPAL_API_KEY", "VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY", "DAYTONA_V2_API_URL", "DAYTONA_API_KEY"} {
+	for _, name := range []string{"VMPAL_V1_API_URL", "VMPAL_API_KEY", "VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY"} {
 		t.Setenv(name, "")
 	}
 	var original atomic.Int32

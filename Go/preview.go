@@ -133,3 +133,35 @@ func (p *Ports) SignedPreviewLink(ctx context.Context, port int, opts *SignedPre
 func (p *Ports) RevokeSignedPreviewLinks(ctx context.Context) error {
 	return p.request(ctx, "POST", "/signed-preview-urls/revoke", nil, nil)
 }
+
+// ListListening reports TCP listeners, including services without preview mappings.
+func (p *Ports) ListListening(ctx context.Context) ([]int, error) {
+	var page struct{ Ports []int }
+	if err := p.box.fileAPI(ctx, "GET", "/port", nil, nil, &page); err != nil {
+		return nil, err
+	}
+	if page.Ports == nil {
+		return nil, errors.New("invalid listening port list")
+	}
+	for _, port := range page.Ports {
+		if port < 1 || port > 65535 {
+			return nil, errors.New("invalid listening port")
+		}
+	}
+	return page.Ports, nil
+}
+
+// IsInUse reports whether a TCP listener is running in the sandbox.
+func (p *Ports) IsInUse(ctx context.Context, port int) (bool, error) {
+	if port < 1 || port > 65535 {
+		return false, errors.New("port must be between 1 and 65535")
+	}
+	var data struct{ IsInUse *bool }
+	if err := p.box.fileAPI(ctx, "GET", "/port/"+strconv.Itoa(port)+"/in-use", nil, nil, &data); err != nil {
+		return false, err
+	}
+	if data.IsInUse == nil {
+		return false, errors.New("invalid listening port response")
+	}
+	return *data.IsInUse, nil
+}

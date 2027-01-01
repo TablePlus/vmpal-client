@@ -1,4 +1,4 @@
-# VMPal Agent Sandbox for Node.js
+# VMPal for Node.js
 
 Run commands in disposable Linux image sandboxes or copies of existing VMs from TypeScript or JavaScript. Use Node.js 20 or later and ES modules.
 
@@ -8,6 +8,31 @@ npm install @tableplus/vmpal@latest
 
 For TypeScript projects, install `typescript` and `@types/node` as development dependencies.
 
+On macOS or Linux, [build a local image from a Dockerfile](https://github.com/TablePlus/vmpal-client/blob/main/docs/api.md#build-a-local-image) and start a sandbox from the resulting image ID. You can stream the build output and inspect recent attempts.
+
+[Run a test on multiple operating systems](https://github.com/TablePlus/vmpal-client/blob/main/docs/api.md#run-a-test-on-several-operating-systems), [build an image on Fleet](https://github.com/TablePlus/vmpal-client/blob/main/docs/api.md#build-on-a-fleet-computer) or [open a Web Terminal and request human help](https://github.com/TablePlus/vmpal-client/blob/main/docs/api.md#open-a-browser-terminal-or-ask-for-help).
+
+Give an agent [temporary MCP access](https://github.com/TablePlus/vmpal-client/blob/main/docs/mcp.md) to a Linux sandbox or a VM clone’s desktop. [Watch the desktop in Live View](https://github.com/TablePlus/vmpal-client/blob/main/docs/mcp.md#open-live-view) or [save a recording when a test fails](https://github.com/TablePlus/vmpal-client/blob/main/docs/api.md#save-a-recording-only-when-a-desktop-test-fails). These features work locally and through Fleet.
+
+See [Managing Agent Sandbox jobs](https://github.com/TablePlus/vmpal-client/blob/main/docs/advanced.md) to get a sandbox ID before startup finishes, find jobs, [stream live output](https://github.com/TablePlus/vmpal-client/blob/main/docs/advanced.md#follow-process-output-live), reconnect to shells, work with Git and files, or change network and secret access.
+
+## Run a command on a Fleet computer
+
+Open **Fleet › Account › AI Apps and API Tokens** and create a token with **View and make changes**. Supply it as `VMPAL_FLEET_TOKEN`. Choose **Copy Fleet UUID** on the target computer and set `VMPAL_FLEET_UUID`. Replace `Build Mac` with its name. Both must match. The command runs on the real computer as its signed-in user.
+
+```js
+import { FleetClient } from "@tableplus/vmpal";
+
+const fleet = new FleetClient(process.env.VMPAL_FLEET_TOKEN);
+const host = await fleet.computer("Build Mac", {
+  fleetUUID: process.env.VMPAL_FLEET_UUID,
+});
+const result = await host.exec(["whoami"], { check: true });
+process.stdout.write(result.stdout);
+```
+
+A read-only Fleet token can [list audit events](https://github.com/TablePlus/vmpal-client/blob/main/docs/fleet.md#read-fleet-audit-logs) by action. See [Fleet commands and scripts](https://github.com/TablePlus/vmpal-client/blob/main/docs/fleet.md) for UUID-only lookup, listing computers and scripts. Sandbox keys and URLs are separate.
+
 ## Choose where to run
 
 - **Local discovery on macOS or Linux.** Start Containers in [VMPal](https://vmpal.com/download) and leave the sandbox URL and key unset.
@@ -16,7 +41,9 @@ For TypeScript projects, install `typescript` and `@types/node` as development d
 
 A Fleet client needs at least one assigned computer to create a sandbox. Use **Add Computer** on its card to assign one later. **Rotate Key** invalidates the old key immediately. Copy the new key and update `VMPAL_API_KEY` in every program that uses it.
 
-Set one matching pair in your program’s environment before it starts. The SDK rejects mixed or incomplete pairs. Keep the key out of code, logs and the sandbox.
+Set one matching pair in your program’s environment before it starts. The SDK rejects incomplete pairs and ignores Daytona settings. Keep the key out of code, logs and the sandbox.
+
+For simultaneous local and Fleet jobs, use `import { SandboxClient } from "@tableplus/vmpal"` and `const client = new SandboxClient({ url, apiKey })`. Each client keeps its own connection and build history. See [examples for concurrent clients, retry keys, isolated code and transfer progress](https://github.com/TablePlus/vmpal-client/blob/main/docs/api.md#use-local-and-fleet-together).
 
 ## Run a Linux image
 
@@ -43,7 +70,7 @@ The example prints `42` and deletes the sandbox. Networking is off by default. D
 
 ## Linux image tools
 
-With a Settings or Fleet key, use `box.files.list`, `readMany`, `writeMany` and `watchDir` for project files. Use `box.git.clone` in an image with Git, `box.runCode` with the selected runtime, or `box.startPTY` for an interactive terminal.
+With a Settings or Fleet key, use `box.files.list`, `readMany`, `writeMany` and `watchDir` for project files. Use `box.git.clone` in an image with Git, `box.runCode` with the selected runtime, or `box.pty.start` for an interactive terminal.
 
 Pass `{persistent: true}` to keep the disk across `box.stop()` and `box.boot()`. Use `box.start(command)` to launch a process. Call `box.metrics()` to read current resource usage. HTTP previews in `box.ports` are private by default. Keep preview tokens and signed URLs out of logs.
 
@@ -53,9 +80,9 @@ Code sessions default to Python. For a Node.js image, select `language: "javascr
 
 ## Clone an existing VM
 
-With SDK 0.3.0, use a Mac running VMPal 0.163 or later to clone a macOS, Windows or Linux guest. Use a clean source because the copy includes the complete disk and any saved credentials. The clone starts offline. Shared folders, clipboard sharing and port forwarding stay disabled.
+Clone a VM locally or through Fleet on an updated Mac, Linux or Windows host. macOS guests require a Mac. Use a clean source because the copy includes the complete disk and any saved credentials. The clone starts offline. Shared folders, clipboard sharing and port forwarding stay disabled.
 
-Install VMPal Tools and set up automatic sign-in in the guest. In the VM’s **Settings › AI Agents**, enable **Allow agent control of this VM** and **Allow sandbox clones**. Shut down the source unless it supports live cloning. Use local discovery on that Mac or the local or Fleet URL and matching key above.
+Install VMPal Tools and set up automatic sign-in in the guest. In the VM’s **Settings › AI Agents**, enable **Allow agent control of this VM** and **Allow sandbox clones**. Shut down the source before cloning on Windows and install the current VMPal Service. Use local discovery on Mac or Linux, or set the matching URL and key on any host. Windows and Linux hosts run VM clones offline.
 
 ```js
 import { Sandbox } from "@tableplus/vmpal";
@@ -71,9 +98,11 @@ try {
 
 Use a VM name, UUID or absolute `.vmpal` path. The [runnable example](https://github.com/TablePlus/vmpal-client/blob/main/Examples/VMPal/clone.mjs) shows the optional `sourceLocation`, `location` and `computer` settings for registered library locations and Fleet host selection. For Windows shell commands pass `["cmd.exe", "/c", "ver"]`. See the [clone guide](https://github.com/TablePlus/vmpal-client#clone-an-existing-vm) for workspace paths and transfer limits.
 
-Use `box.computer.screenshot()` to get the desktop as PNG bytes. `box.computer.tree()` reads accessible controls in supported guests. Use `click`, `move`, `scroll`, `type` and `press` to interact with the copy. Await each call. See [Computer Use](https://github.com/TablePlus/vmpal-client/blob/main/docs/api.md#computer-use).
+To [wait for desktop controls and verify edits](https://github.com/TablePlus/vmpal-client/blob/main/docs/api.md#wait-for-a-control-and-verify-input), use `await ui.fill("Project name", "Demo")` and `await ui.smartClick("Save", {role: "button"})`. If a step fails, call `await ui.captureFailure()` before deleting the clone. Review the screenshot and tree for sensitive content before sharing.
 
-With a local or Fleet client key, you can restrict HTTP(S) access to specific domains and request credentials stored on the host. Pass `{ allowDomains: ["api.github.com"], secrets: ["GITHUB_TOKEN"] }` when creating an image sandbox or VM clone. Use only the [secret name](https://github.com/TablePlus/vmpal-client/blob/main/docs/api.md#shared-service-credentials) in your program. Keep the token on the host.
+For desktop control, update VMPal on the computer hosting the clone. Inside the `try` block, use `const ui = box.computer`. Read `await ui.windows()`, capture PNG bytes with `await ui.screenshot()` or click a uniquely named button with `await ui.clickText("Save")`. Use `await ui.find({ name: "Search" })` to locate an editable field and `await ui.setValue(ref, "VMPal")` with its reference on the same handle. Use `await ui.rightClick(x, y)` to open a context menu. You can [capture a smaller JPEG](https://github.com/TablePlus/vmpal-client/blob/main/docs/api.md#capture-a-smaller-image), drag the pointer and hold keys. See [Computer Use](https://github.com/TablePlus/vmpal-client/blob/main/docs/api.md#computer-use) for local and Fleet examples.
+
+With a local or Fleet client key, you can restrict HTTP(S) access to specific domains and request credentials stored on the host. Pass `{ allowDomains: ["api.github.com"], secrets: ["GITHUB_TOKEN"] }` when creating an image sandbox or a VM clone hosted on a Mac. Use only the [secret name](https://github.com/TablePlus/vmpal-client/blob/main/docs/api.md#shared-service-credentials) in your program. Keep the token on the host.
 
 ## Keep sandboxes ready for the next job
 

@@ -80,6 +80,22 @@ class Ports:
         page = self._client.call("GET", self._path + "/ports", again=True)
         return [_endpoint(item) for item in page["ports"]]
 
+    def list_listening(self) -> list[int]:
+        """List TCP listeners, including services without preview mappings."""
+        raw = self._client.call("GET", _require(self._toolbox) + "/port", again=True)
+        ports = raw.get("ports") if isinstance(raw, dict) else None
+        if not isinstance(ports, list) or any(type(p) is not int or not 1 <= p <= 65535 for p in ports):
+            raise SandboxError("Invalid listening port list.")
+        return ports
+
+    def is_in_use(self, port: int) -> bool:
+        """Check whether a TCP listener is running in the sandbox."""
+        self._port(port)
+        raw = self._client.call("GET", f"{self._toolbox}/port/{port}/in-use", again=True)
+        if not isinstance(raw, dict) or type(raw.get("isInUse")) is not bool:
+            raise SandboxError("Invalid listening port response.")
+        return raw["isInUse"]
+
     def get(self, port: int) -> PreviewEndpoint:
         return _endpoint(self._client.call("GET", self._port(port), again=True))
 
