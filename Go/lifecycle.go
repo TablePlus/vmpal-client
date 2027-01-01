@@ -1,11 +1,10 @@
 package vmpal
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -132,33 +131,42 @@ func (s *Sandbox) waitFor(ctx context.Context, target string) error {
 	for {
 		// Short long-polls also detect an operation that restored the old
 		// state with an error, e.g. restart returning to running.
-		ms := int64(1000)
-		if deadline, ok := ctx.Deadline(); ok {
-			ms = max(0, min(ms, time.Until(deadline).Milliseconds()))
+		poll := time.Second
+		if target == "deleted" {
+			poll = waitSeconds * time.Second
 		}
-		q := url.Values{"wait": {wait}, "timeout_ms": {strconv.FormatInt(ms, 10)}}
-		info, err := s.client.fetchInfo(ctx, "GET", path, q, nil, true)
+		if deadline, ok := ctx.Deadline(); ok {
+			poll = min(poll, time.Until(deadline))
+		}
+		info, err := s.client.fetchInfo(ctx, "GET", path, waitQuery(wait, poll), nil, true)
 		if err != nil {
 			return err
 		}
 		if info.ID != s.ID {
 			return errors.New("VMPal returned a different sandbox ID")
 		}
-		if info.Error != "" {
-			return &SandboxError{Message: info.Error}
-		}
-		if info.State == target {
-			return nil
-		}
-		switch info.State {
-		case "creating", "pausing", "stopping":
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(50 * time.Millisecond):
+		if target == "deleted" {
+			// Both deleting and deleted map to State "deleted". Fleet marks
+			// unreachable sandboxes lost and reclaims them on reconnect.
+			switch cmp.Or(info.Status, info.State) {
+			case "deleted", "lost":
+				return nil
+			case "deleting":
+				// A failed startup can retain its error while the disk detaches.
+			default:
+				return &SandboxError{Message: cmp.Or(info.Error, "VMPal could not confirm deletion.")}
 			}
-		default:
+		} else if info.Error != "" {
+			return &SandboxError{Message: info.Error}
+		} else if info.State == target {
+			return nil
+		} else if info.State != "creating" && info.State != "pausing" && info.State != "stopping" {
 			return &SandboxError{Message: fmt.Sprintf("expected sandbox state %s, got %s", target, info.State)}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
 }

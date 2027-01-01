@@ -117,10 +117,17 @@ export async function waitFor(client: Client, path: string, id: string, target: 
     // Check for transitions that reverted to the original state with an error.
     const info = await get(client, path, Math.min(left, 35000), signal, target === "ready" ? "running" : target);
     if (info.id !== id) throw new SandboxError("VMPal returned a different sandbox ID.");
-    if (info.error) throw new SandboxError(info.error);
-    if (info.state === target) return;
-    if (!["creating", "pausing", "stopping"].includes(info.state)) {
-      throw new SandboxError("Expected sandbox state " + target + ", got " + info.state + ".");
+    if (target === "deleted") {
+      // Both deleting and deleted map to state "deleted". Fleet reclaims lost sandboxes on reconnect.
+      const status = info.status ?? info.state;
+      if (status === "deleted" || status === "lost") return;
+      if (status !== "deleting") throw new SandboxError(info.error ?? "VMPal could not confirm deletion.");
+    } else {
+      if (info.error) throw new SandboxError(info.error);
+      if (info.state === target) return;
+      if (!["creating", "pausing", "stopping"].includes(info.state)) {
+        throw new SandboxError("Expected sandbox state " + target + ", got " + info.state + ".");
+      }
     }
     await delay(Math.min(50, Math.max(0, until - Date.now())), undefined, { signal });
   }

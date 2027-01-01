@@ -93,7 +93,7 @@ export async function get(client: Client, sandbox: string, timeoutMs?: number, s
   // A transition may roll back to a stable state with an error. Keep the server
   // wait short, but leave the transport enough time for a Fleet round trip.
   const query = timeoutMs === undefined ? undefined : {
-    wait: target ?? "running", timeout_ms: Math.max(0, Math.min(target ? 1000 : 25000, timeoutMs - 250)),
+    wait: target ?? "running", timeout_ms: Math.max(0, Math.min(target && target !== "deleted" ? 1000 : 25000, timeoutMs - 250)),
   };
   return info(await client.call<Box>("GET", sandbox, { query, again: true, timeoutMs, signal }));
 }

@@ -685,9 +685,17 @@ class Sandbox(LifecycleMixin, CodeMixin, BrowserMixin, DiscoveryMixin):
         return result
 
     def delete(self) -> None:
-        """Ends the sandbox and deletes its files. Deleting one that's gone does nothing."""
+        """Delete the sandbox and wait up to 60 seconds for its volumes to detach. Safe to repeat."""
+        until = lifecycle_deadline(60)
         try:
-            self._client.call("DELETE", self._path, again=True)
+            status, reply = self._client.call("DELETE", self._path, again=True, with_status=True,
+                                              deadline=until if self._client.keyed else None)
+            if not isinstance(reply, dict):
+                raise SandboxError("Invalid deletion response from VMPal.")
+            if reply.get("id", self.id) != self.id:
+                raise SandboxError("VMPal returned a different sandbox ID.")
+            if self._client.keyed and (status == 202 or reply.get("status") == "deleting"):
+                self._wait_for("deleted", until)
         except SandboxError as error:
             if error.status not in (404, 410):
                 raise

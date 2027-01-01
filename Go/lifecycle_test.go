@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type lifecycleStep struct {
@@ -169,6 +171,10 @@ func TestForkCancelAfterAcceptance(t *testing.T) {
 		case "POST /sandboxes/a/fork":
 			fmt.Fprint(w, `{"id":"b","forked_from":"a","status":"booting"}`)
 		case "GET /sandboxes/b":
+			if r.URL.Query().Get("wait") == "deleted" {
+				fmt.Fprint(w, `{"id":"b","status":"deleted"}`)
+				return
+			}
 			cancel()
 			<-r.Context().Done()
 		case "DELETE /sandboxes/b":
@@ -186,6 +192,77 @@ func TestForkCancelAfterAcceptance(t *testing.T) {
 	}
 }
 
+func TestSandboxDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		remove  int
+		reply   string
+		poll    int
+		result  string
+		wantErr bool
+	}{
+		{"accepted", 202, `{"id":"a","status":"deleting"}`, 200, `{"id":"a","status":"deleted"}`, false},
+		{"async empty", 202, "", 200, `{"id":"a","status":"deleted"}`, false},
+		{"lost", 202, "", 200, `{"id":"a","status":"lost","error":"offline"}`, false},
+		{"gone", 202, "", 410, "", false},
+		{"not found", 202, "", 404, "", false},
+		{"denied", 202, "", 403, "", true},
+		{"failed", 202, "", 200, `{"id":"a","status":"failed","error":"detach failed"}`, true},
+		{"wrong poll ID", 202, "", 200, `{"id":"wrong","status":"deleted"}`, true},
+		{"wrong delete ID", 202, `{"id":"wrong","status":"deleting"}`, 0, "", true},
+		{"already gone", 404, "", 0, "", false},
+		{"synchronous", 204, "", 0, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var polls atomic.Int32
+			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/sandbox/sandboxes/a" || r.Header.Get("Authorization") != "Bearer only" {
+					t.Error("wrong sandbox or key")
+				}
+				if r.Method == "DELETE" {
+					w.WriteHeader(tc.remove)
+					fmt.Fprint(w, tc.reply)
+					return
+				}
+				q := r.URL.Query()
+				ms, _ := strconv.Atoi(q.Get("timeout_ms"))
+				if polls.Add(1) > 1 || tc.poll == 0 || r.Method != "GET" || q.Get("wait") != "deleted" || ms < 1 || ms > 5000 {
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+					w.WriteHeader(400)
+					return
+				}
+				w.WriteHeader(tc.poll)
+				fmt.Fprint(w, tc.result)
+			}))
+			defer h.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			box := (&Client{URL: h.URL + "/v1/sandbox", Key: "only", keyed: true}).sandbox("a", false)
+			if err := box.Delete(ctx); (err != nil) != tc.wantErr || (polls.Load() != 0) != (tc.poll != 0) {
+				t.Fatalf("polls=%d err=%v", polls.Load(), err)
+			}
+		})
+	}
+}
+
+func TestDeleteHonorsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "DELETE" {
+			w.WriteHeader(202)
+			return
+		}
+		cancel()
+		<-r.Context().Done()
+	}))
+	defer h.Close()
+	box := (&Client{URL: h.URL, Key: "only", keyed: true}).sandbox("a", false)
+	if err := box.Delete(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal("expected cancellation while waiting for deletion", err)
+	}
+}
+
 func TestLocalDisks(t *testing.T) {
 	ctx := t.Context()
 	c := lifecycleClient(t, "",
@@ -195,7 +272,9 @@ func TestLocalDisks(t *testing.T) {
 		lifecycleStep{"GET /volumes/data", `{"id":"vol_data","size_gib":4}`},
 		lifecycleStep{"POST /sandboxes", `{"id":"a","status":"running"}`},
 		lifecycleStep{"DELETE /volumes/vol_data", `409 {"message":"busy"}`},
-		lifecycleStep{"DELETE /sandboxes/a", `{}`},
+		lifecycleStep{"DELETE /sandboxes/a", `{"id":"a","status":"deleting"}`},
+		lifecycleStep{"GET /sandboxes/a", `{"id":"a","status":"deleting"}`},
+		lifecycleStep{"GET /sandboxes/a", `{"id":"a","status":"deleted"}`},
 		lifecycleStep{"DELETE /volumes/vol_data", ""},
 		lifecycleStep{"GET /sandboxes/b", `{"id":"b","status":"stopped"}`},
 		lifecycleStep{"POST /sandboxes/b/images", `{"id":"disk","status":"ready"}`},

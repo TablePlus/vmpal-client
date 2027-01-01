@@ -820,11 +820,21 @@ export class Sandbox {
     return result;
   }
 
-  /** Ends the sandbox and deletes its files. Deleting one that's gone does nothing. */
+  /** Wait up to 60 seconds for a keyed sandbox to release its disk. Deleting one that's gone does nothing. */
   async delete(): Promise<void> {
+    const until = lifecycle.deadline({ timeout: 60 });
+    const signal = this.#client.keyed ? AbortSignal.timeout(60_000) : undefined;
     try {
-      await this.#client.call("DELETE", this.#path, { again: true });
+      let accepted = false;
+      const reply = await this.#client.call<{ id?: string; status?: string }>("DELETE", this.#path, {
+        again: true, signal, onStatus: status => { accepted = status === 202; },
+      });
+      if (reply?.id !== undefined && reply.id !== this.id) throw new SandboxError("VMPal returned a different sandbox ID.");
+      if (this.#client.keyed && (accepted || reply?.status === "deleting")) {
+        await lifecycle.waitFor(this.#client, this.#path, this.id, "deleted", until, signal);
+      }
     } catch (error) {
+      if (signal?.aborted) throw new SandboxError("Timed out waiting for sandbox deletion.");
       if (!(error instanceof SandboxError && (error.status === 404 || error.status === 410))) throw error;
     } finally {
       this.#hold?.close();

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -406,13 +407,40 @@ func (s *Sandbox) Info(ctx context.Context) (*Info, error) {
 }
 
 // Delete stops all commands and removes the sandbox's files. Repeated calls are safe.
+// For Settings and Fleet it waits up to a minute, bounded by ctx, for deletion
+// to finish so an attached disk can be reused. Canceling the wait does not undo deletion.
 func (s *Sandbox) Delete(ctx context.Context) error {
 	if s.release != nil {
 		defer s.release()
 	}
-	err := s.call(ctx, "DELETE", "", nil, nil, nil, true)
-	var refusal *SandboxError
-	if errors.As(err, &refusal) && (refusal.Status == 404 || refusal.Status == 410) {
+	path, err := sandboxPath(s.ID)
+	if err != nil {
+		return err
+	}
+	if s.client.keyed {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+	}
+	code, data, err := s.client.callRaw(ctx, "DELETE", path, nil, nil, true)
+	if err == nil && s.client.keyed {
+		var reply struct {
+			ID     *string
+			Status string
+		}
+		if len(data) != 0 {
+			if err := json.Unmarshal(data, &reply); err != nil {
+				return err
+			}
+			if reply.ID != nil && *reply.ID != s.ID {
+				return errors.New("VMPal accepted deletion for a different sandbox ID")
+			}
+		}
+		if code == http.StatusAccepted || reply.Status == "deleting" {
+			err = s.waitFor(ctx, "deleted")
+		}
+	}
+	if hasStatus(err, http.StatusNotFound) || hasStatus(err, http.StatusGone) {
 		return nil
 	}
 	return err

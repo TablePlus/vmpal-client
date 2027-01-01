@@ -787,7 +787,11 @@ Use a Settings key on macOS, Linux or Windows for disk images and named volumes.
 
 Pass a saved image’s ID as the image argument to create. To mount a disk, use Python `volumes=[{"volume": disk.id, "mount_path": "/mnt/data"}]`, JavaScript `volumes: [{volume: disk.id, mountPath: "/mnt/data"}]` or Go `Volumes: []vmpal.VolumeMount{{Volume: disk.ID, MountPath: "/mnt/data"}}`.
 
-Choose a disk size of 1–512 GiB and a mount path under `/mnt/<name>`, except `/mnt/scratch`. A sandbox can have one writable volume, and the volume can be attached to only one sandbox at a time. A mounted sandbox can stop but cannot pause. Delete the sandbox to release the volume before mounting it elsewhere. Deleting the volume permanently removes the saved data.
+Choose a disk size of 1–512 GiB and a mount path under `/mnt/<name>`, except `/mnt/scratch`. A sandbox can have one writable volume, and the volume can be attached to only one sandbox at a time. A mounted sandbox can stop but cannot pause.
+
+To reuse a volume, call `box.delete()` in Python, `await box.delete()` in JavaScript or `box.Delete(ctx)` in Go. After the call succeeds, you can mount the volume in a new sandbox immediately. Deleting the volume itself permanently removes the saved data.
+
+With a Settings or Fleet key, the SDK waits up to 60 seconds for deletion. A shorter Go context deadline takes precedence. If the wait times out, cleanup can still finish in the background. You can safely retry deletion with the same sandbox ID. If Fleet has already marked a sandbox as lost, the host cleans it up when it reconnects.
 
 ### HTTP previews and metrics
 

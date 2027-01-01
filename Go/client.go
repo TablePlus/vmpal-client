@@ -265,36 +265,41 @@ func (c *Client) openConditional(ctx context.Context, method, path string, q url
 }
 
 func (c *Client) call(ctx context.Context, method, path string, q url.Values, body, out any, retry bool) error {
+	_, data, err := c.callRaw(ctx, method, path, q, body, retry)
+	if err != nil || out == nil {
+		return err
+	}
+	return json.Unmarshal(data, out)
+}
+
+func (c *Client) callRaw(ctx context.Context, method, path string, q url.Values, body any, retry bool) (int, []byte, error) {
 	var payload []byte
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return 0, nil, err
 		}
 		payload = b
 	}
 	for {
 		callCtx, cancel := context.WithTimeout(ctx, 85*time.Second)
-		r, err := c.open(callCtx, method, path, q, payload, nil)
+		r, err := c.openResponse(callCtx, method, path, q, payload, nil)
 		if err == nil {
 			var data []byte
-			data, err = io.ReadAll(r)
-			r.Close()
+			data, err = io.ReadAll(r.Body)
+			r.Body.Close()
 			if err == nil {
 				cancel()
-				if out == nil {
-					return nil
-				}
-				return json.Unmarshal(data, out)
+				return r.StatusCode, data, nil
 			}
 		}
 		cancel()
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return 0, nil, ctx.Err()
 		}
 		var netErr net.Error
 		if !retry || !(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &netErr)) {
-			return err
+			return 0, nil, err
 		}
 		retry = false
 	}

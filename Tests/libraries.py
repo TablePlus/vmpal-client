@@ -524,6 +524,7 @@ def client_sandbox(language, local=False):
     terminal = {"id": "job", "state": "terminal", "reason": "exited", "exitCode": 0}
     data = b"\x00\xff\nbinary"
     created = []
+    deletion_waits = {}
 
     def handle(request, call):
         query = parse_qs(urlsplit(request.path).query)
@@ -535,12 +536,22 @@ def client_sandbox(language, local=False):
             return 202, {"id": "box" if created[-1]["image"] == IMAGE else "bad", "status": "booting"}
         if call == "GET /sandboxes":
             return 200, {"sandboxes": [running], "next_cursor": None}
+        if call in ("DELETE /sandboxes/box", "DELETE /sandboxes/bad"):
+            box = call.rsplit("/", 1)[1]
+            deletion_waits[box] = 0
+            return 202, {"id": box, "status": "deleting"}
+        if call in ("GET /sandboxes/box", "GET /sandboxes/bad") and query.get("wait") == ["deleted"]:
+            box = call.rsplit("/", 1)[1]
+            if box not in deletion_waits or not 0 < int(query.get("timeout_ms", ["0"])[0]) <= 60000:
+                return 400, {"message": "Expected a bounded wait after deletion"}
+            deletion_waits[box] += 1
+            if deletion_waits[box] == 1:
+                return 200, {"id": box, "status": "deleting"}
+            return 200, {"id": box, "status": "deleted"}
         if call == "GET /sandboxes/box":
             return 200, running
         if call == "GET /sandboxes/bad" and query.get("wait") == ["running"] and "timeout_ms" in query:
             return 200, {"id": "bad", "status": "failed", "error": "No such image"}
-        if call in ("DELETE /sandboxes/box", "DELETE /sandboxes/bad"):
-            return 202, {"status": "deleting"}
         if (call == f"POST {processes}" and query.get("logs") == ["text"] and "waitMs" in query
                 and json.loads(body).get("argv") == ["sh", "-c", "echo hi"]):
             return 201, {**terminal, "logs": {"frames": [{"channel": "stdout", "data": "hi\n"}],
@@ -607,8 +618,9 @@ def client_sandbox(language, local=False):
                     program("write", box=box, path="a + b", data=encoded)
                     check(program("read", box=box, path="a + b") == encoded, f"{label}: binary file transfers")
                     program("delete", box=box)
+                    check(deletion_waits.get(box) == 2, f"{label}: waits for volume release before returning")
                     failed = program.fails("create", image="missing")
-                    check(failed and "No such image" in str(failed) and f"DELETE {prefix}/sandboxes/bad" in server.requests,
+                    check(failed and "No such image" in str(failed) and deletion_waits.get("bad") == 2,
                           f"{label}: deletes a sandbox that failed to boot", failed)
                     check(f"DELETE {prefix}/sandboxes/box" in server.requests
                           and all(f" {prefix}/" in path and not path.endswith("/hold") for path in server.requests),

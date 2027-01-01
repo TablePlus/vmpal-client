@@ -292,7 +292,8 @@ class Client:
 
     def call(self, method: str, path: str, query: Optional[dict[str, Any]] = None, body: Any = None, wait: int = 0,
              timeout: Optional[float] = None, again: bool = False, raw: bool | Literal["video"] = False, *,
-             if_match: Optional[str] = None, etags: Optional[list[str]] = None) -> Any:
+             if_match: Optional[str] = None, etags: Optional[list[str]] = None, with_status: bool = False,
+             deadline: Optional[float] = None) -> Any:
         """A JSON request. again: a connection that drops is tried once more (only for what's safe to ask twice)."""
         query = dict(query or {})
         if wait:
@@ -310,12 +311,19 @@ class Client:
 
         for attempt in (1, 2):
             try:
-                connection, response = self.open(method, path, query, headers, wait + 60 if timeout is None else timeout,
+                budget = wait + 60 if timeout is None else timeout
+                if deadline is not None:
+                    # A dropped long poll must not give its retry a fresh timeout.
+                    budget = min(budget, deadline - time.monotonic())
+                    if budget <= 0:
+                        raise SandboxError("Timed out waiting for VMPal.")
+                connection, response = self.open(method, path, query, headers, budget,
                                                  send if data is not None else None)
                 try:
                     if etags is not None:
                         etags.extend(response.headers.get_all("ETag", []))
-                    return self.answer(response, raw=raw)
+                    answer = self.answer(response, raw=raw)
+                    return (response.status, answer) if with_status else answer
                 finally:
                     connection.close()
             except (OSError, http.client.HTTPException) as error:

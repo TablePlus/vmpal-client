@@ -304,6 +304,77 @@ test("volume mount, image capture, list cursors and explicit deletion", async t 
   assert.equal((await box.captureImage("build")).diskMiB, 4096);
 });
 
+test("delete waits for volume detachment on Settings and completion on Fleet", async t => {
+  for (const prefix of ["", "/v1/sandbox"]) {
+    let polls = 0;
+    const calls = await helper(t, prefix, ({ route, url }, res) => {
+      switch (route) {
+        case "POST /sandboxes": return { id: "box", status: "running" };
+        case "DELETE /sandboxes/box":
+          res.writeHead(202);
+          return { id: "box", status: "deleting" };
+        case "GET /sandboxes/box":
+          assert.equal(url.searchParams.get("wait"), "deleted");
+          assert.ok(Number(url.searchParams.get("timeout_ms")) > 0);
+          return { id: "box", state: "deleted", status: ++polls === 1 ? "deleting" : "deleted", error: "old startup error" };
+        case "DELETE /volumes/vol_data": return polls === 2 ? {} : new SandboxError("Volume attached", 409);
+      }
+    });
+    const box = await Sandbox.create("alpine");
+    await box.delete();
+    assert.equal(polls, 2);
+    if (!prefix) await Sandbox.deleteVolume("vol_data");
+    assert.equal(calls.filter(c => c.route === "DELETE /sandboxes/box").length, 1);
+  }
+});
+
+test("delete handles synchronous replies, absent sandboxes and Fleet loss without hiding other failures", async t => {
+  let code = 204;
+  let result: unknown;
+  const calls = await helper(t, "/v1/sandbox", ({ route }, res) => {
+    if (route === "POST /sandboxes") return { id: "a", status: "running" };
+    if (route === "DELETE /sandboxes/a") {
+      res.writeHead(code).end();
+      return null;
+    }
+    if (route === "GET /sandboxes/a") return result;
+  });
+  const box = await Sandbox.create("alpine");
+  for (code of [200, 204, 404, 410]) await box.delete();
+  assert.ok(!calls.some(call => call.route.startsWith("GET")));
+  code = 202; // Empty accepted response still needs confirmation.
+  for (result of [new SandboxError("Gone", 404), new SandboxError("Gone", 410), { id: "a", status: "lost" }]) {
+    await box.delete();
+  }
+  result = { id: "different", status: "deleted" };
+  await assert.rejects(box.delete(), /different sandbox ID/);
+  result = { id: "a", status: "failed" };
+  await assert.rejects(box.delete(), /failed/);
+  result = { id: "a", status: "running" };
+  await assert.rejects(box.delete(), /confirm deletion/);
+  result = new SandboxError("Unavailable", 503);
+  await assert.rejects(box.delete(), ServiceUnavailableError);
+});
+
+test("delete bounds an unresponsive wait and never replays DELETE after acceptance", async t => {
+  const deadline = new AbortController();
+  const calls = await helper(t, "", ({ route }) => {
+    if (route === "POST /sandboxes") return { id: "a", status: "running" };
+    if (route === "DELETE /sandboxes/a") return { id: "a", status: "deleting" };
+    if (route === "GET /sandboxes/a") {
+      deadline.abort();
+      return null;
+    }
+  });
+  const box = await Sandbox.create("alpine");
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    assert.equal(ms, 60_000);
+    return deadline.signal;
+  });
+  await assert.rejects(box.delete(), /timed out/i);
+  assert.deepEqual(calls.map(call => call.route), ["POST /sandboxes", "DELETE /sandboxes/a", "GET /sandboxes/a"]);
+});
+
 test("native and VM handles fail clearly without mutating a disk", async t => {
   await assert.rejects(Sandbox.listVolumes(), /Settings/);
   await assert.rejects(Sandbox.create("alpine", { persistent: true }), /VMPAL_API_KEY/);

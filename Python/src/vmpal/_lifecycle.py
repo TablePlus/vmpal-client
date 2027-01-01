@@ -153,22 +153,34 @@ class LifecycleMixin:
 
     def _wait_for(self, target: str, until: float) -> None:
         wait = "running" if target == "ready" else target
+        # Poll other transitions more often. A failed restart can restore the original state with an error.
+        poll_ms = 25000 if target == "deleted" else 1000
         while True:
             left = until - time.monotonic()
             if left <= 0:
                 raise SandboxError(f"Timed out waiting for sandbox state {target}.")
-            # A failed restart can restore the original state with an error.
-            query = {"wait": wait, "timeout_ms": max(0, min(1000, int(left * 1000) - 250))}
-            data = self._client.call("GET", self._path, query, timeout=min(left, 35), again=True)
-            if data.get("id") != self.id:
+            query = {"wait": wait, "timeout_ms": max(0, min(poll_ms, int(left * 1000) - 250))}
+            data = self._client.call("GET", self._path, query, timeout=min(left, 35), again=True,
+                                     deadline=until if target == "deleted" else None)
+            if not isinstance(data, dict) or data.get("id") != self.id:
                 raise SandboxError("VMPal returned a different sandbox ID.")
-            info = _fleet.info(data)
-            if info.get("error"):
-                raise SandboxError(self._client.redacted(str(info["error"])))
-            if info["state"] == target:
-                return
-            if info["state"] not in ("creating", "pausing", "stopping"):
-                raise SandboxError(f"Expected sandbox state {target}, got {info['state']}.")
+            if target == "deleted":
+                # The SDK's normalized state is already "deleted" during volume detach.
+                # A lost Fleet sandbox is no longer available to this client.
+                status = data.get("status") or data.get("state")
+                if status in ("deleted", "lost"):
+                    return
+                if status != "deleting":
+                    message = data.get("error") or "VMPal could not confirm deletion."
+                    raise SandboxError(self._client.redacted(str(message)))
+            else:
+                info = _fleet.info(data)
+                if info.get("error"):
+                    raise SandboxError(self._client.redacted(str(info["error"])))
+                if info["state"] == target:
+                    return
+                if info["state"] not in ("creating", "pausing", "stopping"):
+                    raise SandboxError(f"Expected sandbox state {target}, got {info['state']}.")
             time.sleep(max(0, min(0.05, until - time.monotonic())))
 
     def _transition(self, action: str, target: str, timeout: float) -> None:

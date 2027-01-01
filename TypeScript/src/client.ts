@@ -357,12 +357,13 @@ export class Client {
   async call<T>(
     method: string,
     path: string,
-    { query, body, wait = 0, again = false, timeoutMs, idleTimeoutMs = (wait + 60) * 1000, raw = false, signal, ifMatch, onETag }: {
+    { query, body, wait = 0, again = false, timeoutMs, idleTimeoutMs = (wait + 60) * 1000, raw = false, signal, ifMatch, onETag, onStatus }: {
       query?: Query; body?: unknown; wait?: number; again?: boolean; timeoutMs?: number; raw?: Raw; signal?: AbortSignal;
       /** Override the normal socket inactivity limit for synchronous operations such as disk copies. */
       idleTimeoutMs?: number;
       ifMatch?: string;
       onETag?: (value: string | undefined) => void;
+      onStatus?: (status: number | undefined) => void;
     } = {},
   ): Promise<T> {
     const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
@@ -384,6 +385,7 @@ export class Client {
           send: data ? (write) => write(data) : undefined,
         });
         const result = await answer(response, raw);
+        onStatus?.(response.statusCode);
         if (onETag) {
           const tags = response.headersDistinct.etag;
           onETag(tags?.length === 1 ? tags[0] : undefined);
