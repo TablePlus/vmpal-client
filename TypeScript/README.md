@@ -3,7 +3,7 @@
 Run commands in disposable Linux image sandboxes or copies of existing VMs from TypeScript or JavaScript. Use Node.js 20 or later and ES modules.
 
 ```sh
-npm install @tableplus/vmpal
+npm install @tableplus/vmpal@latest
 ```
 
 For TypeScript projects, install `typescript` and `@types/node` as development dependencies.

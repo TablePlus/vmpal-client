@@ -89,7 +89,7 @@ Use Python 3.10 or newer. In Bash or Zsh, run these commands to create a virtual
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install vmpal
+python3 -m pip install --upgrade vmpal
 ```
 
 On Windows with PowerShell, activate the environment with `.\.venv\Scripts\Activate.ps1` after creating it. If your interpreter is named `python`, use it in place of `python3`.
@@ -114,7 +114,7 @@ with Sandbox.create("python:3.12-slim") as box:
 Use Node.js 20 or newer. The package includes TypeScript declarations.
 
 ```sh
-npm install @tableplus/vmpal
+npm install @tableplus/vmpal@latest
 ```
 
 Run the [Node.js example](Examples/VMPal/example.mjs) with `node Examples/VMPal/example.mjs` from the repository root. You can also save the same code as `example.mts` and run `node example.mts` on Node.js 22.18 or later.
@@ -279,7 +279,7 @@ The export includes uncommitted edits and nonignored untracked files. Check the 
 
 - Add `--internet` before `--` to enable internet access for image jobs.
 - To use a local client key or Fleet, [set the URL and key](#choose-where-to-run), add `--client` before `--` and choose an image with `tar`. The CLI requires explicit permission before it sends your files to a configured endpoint.
-- To use the optional Daytona SDK for image jobs, install it with `python3 -m pip install 'daytona>=2.23,<3'` and pass `--daytona` before `--`. Set both `DAYTONA_V2_API_URL` and `DAYTONA_API_KEY` to the VMPal address and matching key. Leave the other URL and key pairs unset. The image needs `tar`.
+- To use the optional Daytona SDK for image jobs, install it with `python3 -m pip install --upgrade daytona` and pass `--daytona` before `--`. Set both `DAYTONA_V2_API_URL` and `DAYTONA_API_KEY` to the VMPal address and matching key. Leave the other URL and key pairs unset. The image needs `tar`.
 - On Mac, `--vm "CI Mac"` runs the job in a disposable clone with shared networking. Supply the VM's name, ID, or full `.vmpal` folder path in a registered VMPal library location.
 
 The Mac CLI places each clone beside its source. If the VM supports live snapshots, it can be running or paused. Save your work first. VMPal may pause a running VM temporarily and then resume it. The clone boots from a copy of the disk, including any saved credentials. For repeatable CI, use a clean, shut-down VM.

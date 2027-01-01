@@ -1,6 +1,6 @@
 # Run a VMPal sandbox with the Daytona SDK
 
-Each example uses the official Daytona SDK 2.23.0 to create a Linux VM, print `42` and delete the VM. Run the commands in this directory.
+Each example uses the latest official Daytona SDK to create a Linux VM, print `42` and delete the VM. Run the commands in this directory.
 
 ## Connect to VMPal
 
@@ -29,14 +29,14 @@ export DAYTONA_API_KEY
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install daytona==2.23.0
+python3 -m pip install --upgrade daytona
 python3 example.py
 ```
 
 ## TypeScript with Node.js 22.18+
 
 ```sh
-npm install --no-save @daytona/sdk@2.23.0
+npm install @daytona/sdk@latest
 node example.mts
 ```
 
@@ -46,6 +46,6 @@ Initialize the module once, then use `go run .` for subsequent runs.
 
 ```sh
 go mod init example.com/vmpal-daytona
-go get go.daytona.com/sdk/v2@v2.23.0
+go get go.daytona.com/sdk/v2@latest
 go run .
 ```

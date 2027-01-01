@@ -3,7 +3,7 @@
 Run commands in disposable Linux image sandboxes or copies of existing VMs with Python 3.10 or later.
 
 ```sh
-python3 -m pip install vmpal
+python3 -m pip install --upgrade vmpal
 ```
 
 ## Choose where to run
