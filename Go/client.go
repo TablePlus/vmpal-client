@@ -1,5 +1,6 @@
-// Package vmpal runs commands in disposable Linux VMs using the native VMPal
-// sandbox API on macOS and Linux. The zero value of Client discovers VMPal.
+// Package vmpal runs commands in disposable sandboxes created from Linux images
+// or existing VMs. A zero Client reads VMPAL_V1_API_URL and VMPAL_API_KEY,
+// or discovers the local VMPal engine if both are unset.
 package vmpal
 
 import (
@@ -19,13 +20,18 @@ import (
 	"time"
 )
 
-// Client is safe for concurrent use. Set URL (including /v1) and Key together
-// to use an explicit endpoint, or set Socket to override local discovery.
+// Client is safe for concurrent use. Set URL and Key together
+// for a Settings or Fleet endpoint. An explicit URL ending in /v1 selects
+// the native API. Set Socket alone to force local engine discovery.
+// A zero Client checks the environment for each top-level operation.
+// Returned sandboxes retain their original credentials or discovery socket.
 // Do not change these fields or copy the client after the first request.
 type Client struct {
 	URL, Key, Socket string
 	mu               sync.Mutex
+	local            *Client // most recently selected discovery socket
 	found            *endpoint
+	keyed            bool // Settings or Fleet, set on the resolved copy only
 }
 
 type endpoint struct {
@@ -63,7 +69,9 @@ func refusal(res *http.Response) error {
 	return &SandboxError{Status: res.StatusCode, Message: reply.Message}
 }
 
-func discover(ctx context.Context, socket string) (*endpoint, error) {
+// Keep one shared discovery cache for the current socket. If the caller switches
+// sockets, existing handles still refresh credentials through their own socket.
+func (c *Client) localClient(socket string) (*Client, error) {
 	if socket == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -71,6 +79,22 @@ func discover(ctx context.Context, socket string) (*endpoint, error) {
 		}
 		socket = filepath.Join(home, ".vmpal", "docker.sock")
 	}
+	if !filepath.IsAbs(socket) && !strings.HasPrefix(socket, "@") {
+		absolute, err := filepath.Abs(socket)
+		if err != nil {
+			return nil, err
+		}
+		socket = absolute
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.local == nil || c.local.Socket != socket {
+		c.local = &Client{Socket: socket}
+	}
+	return c.local, nil
+}
+
+func discover(ctx context.Context, socket string) (*endpoint, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	unix := http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -106,31 +130,68 @@ func discover(ctx context.Context, socket string) (*endpoint, error) {
 	return &ep, nil
 }
 
-func (c *Client) address(ctx context.Context, stale *endpoint) (*endpoint, error) {
-	if stale == nil && (c.URL != "" || c.Key != "" || c.Socket == "") {
-		address, key := c.URL, c.Key
+// Resolve credentials as a pair once per sandbox. Its methods cannot switch
+// hosts when the environment changes or a client key is refused.
+func (c *Client) configured() (*Client, error) {
+	if c.Socket != "" {
+		if c.URL != "" || c.Key != "" {
+			return nil, errors.New("set either Socket or URL and Key")
+		}
+		return c.localClient(c.Socket)
+	}
+	address, key := c.URL, c.Key
+	u, k := "URL", "Key"
+	if address == "" && key == "" {
+		// Keep the same migration paths as the Python and TypeScript SDKs.
+		for _, pair := range [][2]string{
+			{"VMPAL_V1_API_URL", "VMPAL_API_KEY"},
+			{"VMPAL_SANDBOX_URL", "VMPAL_SANDBOX_KEY"},
+			{"DAYTONA_V2_API_URL", "DAYTONA_API_KEY"},
+		} {
+			a, b := os.Getenv(pair[0]), os.Getenv(pair[1])
+			if a == "" && b == "" {
+				continue
+			}
+			if address != "" || key != "" {
+				return nil, fmt.Errorf("use only one URL and key pair, found both %s and %s", u, pair[0])
+			}
+			u, k, address, key = pair[0], pair[1], a, b
+		}
 		if address == "" && key == "" {
-			address, key = os.Getenv("VMPAL_SANDBOX_URL"), os.Getenv("VMPAL_SANDBOX_KEY")
+			return c.localClient(os.Getenv("VMPAL_SANDBOX_SOCKET"))
 		}
-		if address != "" || key != "" {
-			if address == "" || key == "" {
-				return nil, errors.New("set VMPAL_SANDBOX_URL and VMPAL_SANDBOX_KEY together")
-			}
-			u, err := url.Parse(address)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-				return nil, errors.New("invalid VMPAL_SANDBOX_URL")
-			}
-			return &endpoint{URL: strings.TrimRight(address, "/"), Key: key}, nil
-		}
+	}
+	if address == "" || strings.TrimSpace(key) == "" {
+		return nil, fmt.Errorf("set %s and %s together", u, k)
+	}
+	if !validURL(address) {
+		return nil, fmt.Errorf("invalid %s", u)
+	}
+	address = strings.TrimRight(address, "/")
+	keyed := true
+	switch u {
+	case "URL":
+		keyed = !strings.HasSuffix(address, "/v1")
+	case "VMPAL_SANDBOX_URL":
+		keyed = strings.HasSuffix(address, "/v1/sandbox")
+	}
+	return &Client{URL: address, Key: key, keyed: keyed}, nil
+}
+
+func validURL(address string) bool {
+	u, err := url.Parse(address)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" &&
+		u.User == nil && u.Port() != "0" && !strings.ContainsAny(address, " ?#\\")
+}
+
+func (c *Client) address(ctx context.Context, stale *endpoint) (*endpoint, error) {
+	if c.URL != "" {
+		return &endpoint{URL: c.URL, Key: c.Key}, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.found == nil || c.found == stale {
-		socket := c.Socket
-		if socket == "" {
-			socket = os.Getenv("VMPAL_SANDBOX_SOCKET")
-		}
-		ep, err := discover(ctx, socket)
+		ep, err := discover(ctx, c.Socket)
 		if err != nil {
 			return nil, err
 		}
@@ -139,9 +200,17 @@ func (c *Client) address(ctx context.Context, stale *endpoint) (*endpoint, error
 	return c.found, nil
 }
 
+func (c *Client) open(ctx context.Context, method, path string, q url.Values, payload []byte, stream io.Reader) (io.ReadCloser, error) {
+	res, err := c.openResponse(ctx, method, path, q, payload, stream)
+	if err != nil {
+		return nil, err
+	}
+	return res.Body, nil
+}
+
 // Do not replay a streamed upload. Retrying a JSON create is safe only when
 // the server refused authentication or the connection never opened.
-func (c *Client) open(ctx context.Context, method, path string, q url.Values, payload []byte, stream io.Reader) (io.ReadCloser, error) {
+func (c *Client) openResponse(ctx context.Context, method, path string, q url.Values, payload []byte, stream io.Reader) (*http.Response, error) {
 	ep, err := c.address(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -164,7 +233,9 @@ func (c *Client) open(ctx context.Context, method, path string, q url.Values, pa
 		}
 		if stream != nil {
 			req.Header.Set("Content-Type", "application/octet-stream")
-			if strings.HasSuffix(req.URL.Path, "/archive") {
+			if upload, ok := stream.(*multipartUpload); ok {
+				req.Header.Set("Content-Type", upload.contentType)
+			} else if strings.HasSuffix(req.URL.Path, "/archive") {
 				req.Header.Set("Content-Type", "application/x-tar")
 			}
 		}
@@ -190,7 +261,7 @@ func (c *Client) open(ctx context.Context, method, path string, q url.Values, pa
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
 			return nil, refusal(res)
 		}
-		return res.Body, nil
+		return res, nil
 	}
 }
 

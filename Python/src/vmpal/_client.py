@@ -9,6 +9,7 @@ import socket
 import threading
 import urllib.parse
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -44,7 +45,7 @@ class _UnixConnection(http.client.HTTPConnection):
 
 def _endpoint(url: str, key: str, *, local: bool = False, variable: str = "VMPAL_SANDBOX_URL") -> tuple[str, str]:
     invalid = "VMPal returned an invalid local sandbox endpoint." if local else f"Invalid {variable}."
-    if not isinstance(url, str) or not isinstance(key, str) or not key:
+    if not isinstance(url, str) or not isinstance(key, str) or not re.fullmatch(r"[!-~]+", key):
         raise SandboxError(invalid)
     try:
         parts = urllib.parse.urlsplit(url)
@@ -82,14 +83,7 @@ def _configured() -> Optional[tuple[str, str, bool]]:
     return url, key, url_name != "VMPAL_SANDBOX_URL" or url.endswith("/v1/sandbox")
 
 
-def fleet_mode() -> bool:
-    """Fleet and local client keys use the same Daytona-compatible API."""
-    configured = _configured()
-    return bool(configured and configured[2])
-
-
-def _ask_engine() -> tuple[str, str]:
-    path = os.environ.get("VMPAL_SANDBOX_SOCKET") or str(Path.home() / ".vmpal" / "docker.sock")
+def _ask_engine(path: str) -> tuple[str, str]:
     if not hasattr(socket, "AF_UNIX"):
         raise VMPalNotRunning("On Windows, set VMPAL_V1_API_URL and VMPAL_API_KEY from VMPal Settings › Sandboxes › Add Client.")
     connection = _UnixConnection(path, 30)
@@ -119,20 +113,41 @@ def _message(status: int, body: bytes) -> str:
 
 
 class Client:
-    """Use an explicit client endpoint or discover this computer's VMPal."""
+    """One operation and all objects it returns keep this transport for their entire life."""
 
-    def __init__(self) -> None:
+    __slots__ = ("_lock", "_socket", "_found", "keyed")
+
+    def __init__(self, socket_path: str, configured: Optional[tuple[str, str, bool]] = None) -> None:
         self._lock = threading.Lock()
-        self._found: Optional[tuple[str, str]] = None
+        self._socket = socket_path
+        self._found: Optional[tuple[str, str]] = configured[:2] if configured else None
+        self.keyed = bool(configured and configured[2])
 
-    def _address(self, stale: Optional[tuple[str, str]] = None) -> tuple[str, str]:
+    @classmethod
+    def current(cls) -> Client:
         configured = _configured()
         if configured:
-            return configured[0], configured[1]
+            return cls("", configured)
+        path = os.environ.get("VMPAL_SANDBOX_SOCKET") or str(Path.home() / ".vmpal" / "docker.sock")
+        return cls._local(os.path.abspath(path))
+
+    @classmethod
+    @lru_cache(maxsize=8)
+    def _local(cls, path: str) -> Client:
+        # Only cache discovery by socket. Explicit URLs and keys never enter this cache.
+        return cls(path)
+
+    def _address(self, stale: Optional[tuple[str, str]] = None) -> tuple[str, str]:
         with self._lock:
-            if self._found is None or self._found == stale:
-                self._found = _ask_engine()
+            if self._found is None or (self._socket and self._found == stale):
+                self._found = _ask_engine(self._socket)
             return self._found
+
+    def redacted(self, message: str) -> str:
+        if self._found:
+            url, key = self._found
+            message = message.replace(url, "[endpoint]").replace(key, "[key]")
+        return message
 
     def open(self, method: str, path: str, query: dict[str, Any], headers: dict[str, str], timeout: Optional[float],
              send: Optional[Callable[[http.client.HTTPConnection], None]] = None,
@@ -146,6 +161,7 @@ class Client:
             parts = urllib.parse.urlsplit(url)
             kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
             connection = kind(parts.hostname or "", parts.port, timeout=timeout)
+            connection.set_debuglevel(0)  # Never trace the Authorization header.
             try:
                 connection.connect()
             except OSError as error:
@@ -179,7 +195,7 @@ class Client:
             except BaseException:
                 connection.close()
                 raise
-            if response.status == 401 and attempt == 1 and not send and (fresh := self._address(address)) != address:
+            if self._socket and response.status == 401 and attempt == 1 and not send and (fresh := self._address(address)) != address:
                 connection.close()
                 address = fresh
                 continue
@@ -187,7 +203,7 @@ class Client:
         raise AssertionError
 
     def call(self, method: str, path: str, query: Optional[dict[str, Any]] = None, body: Any = None, wait: int = 0,
-             timeout: Optional[float] = None, again: bool = False) -> Any:
+             timeout: Optional[float] = None, again: bool = False, raw: bool = False) -> Any:
         """A JSON request. again: a connection that drops is tried once more (only for what's safe to ask twice)."""
         query = dict(query or {})
         if wait:
@@ -205,19 +221,20 @@ class Client:
                 connection, response = self.open(method, path, query, headers, wait + 60 if timeout is None else timeout,
                                                  send if data is not None else None)
                 try:
-                    return self.answer(response)
+                    return self.answer(response, raw=raw)
                 finally:
                     connection.close()
             except (OSError, http.client.HTTPException) as error:
                 if again and attempt == 1:
                     continue
-                raise SandboxError(f"The connection to VMPal dropped: {error or type(error).__name__}") from error
+                raise SandboxError(f"The connection to VMPal dropped: {type(error).__name__}") from None
 
-    @staticmethod
-    def answer(response: http.client.HTTPResponse) -> Any:
+    def answer(self, response: http.client.HTTPResponse, *, raw: bool = False) -> Any:
         body = response.read()
         if response.status >= 300:
-            raise SandboxError(_message(response.status, body), response.status)
+            raise SandboxError(self.redacted(str(_message(response.status, body))), response.status)
+        if raw:
+            return body
         return json.loads(body) if body.strip() else {}
 
     def upload(self, path: str, query: dict[str, Any], write: Callable[[Callable[[bytes], None]], None],
@@ -248,7 +265,7 @@ class Client:
             finally:
                 connection.close()
         except (OSError, http.client.HTTPException) as error:
-            raise SandboxError(f"The connection to VMPal dropped: {error or type(error).__name__}") from error
+            raise SandboxError(f"The connection to VMPal dropped: {type(error).__name__}") from None
 
     def download(self, path: str, query: dict[str, Any]) -> Iterator[bytes]:
         try:
@@ -266,4 +283,4 @@ class Client:
             finally:
                 connection.close()
         except (OSError, http.client.HTTPException) as error:
-            raise SandboxError(f"The connection to VMPal dropped: {error or type(error).__name__}") from error
+            raise SandboxError(f"The connection to VMPal dropped: {type(error).__name__}") from None

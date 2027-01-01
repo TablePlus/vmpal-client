@@ -10,7 +10,7 @@ import uuid
 from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import quote
 
 from . import _archive
@@ -24,9 +24,13 @@ def segment(identifier: str) -> str:
 
 
 def info(raw: dict[str, Any]) -> dict[str, Any]:
+    if raw.get("class") == "vm" and "state" in raw:
+        return raw
     status = raw["status"]
     if status in ("pending", "queued", "assigned", "booting"):
         state = "creating"
+    elif status in ("paused", "pausing", "stopped", "stopping"):
+        state = status
     elif status in ("deleted", "deleting"):
         state = "deleted"
     else:
@@ -36,7 +40,11 @@ def info(raw: dict[str, Any]) -> dict[str, Any]:
         image = image.get("name") or image.get("id") or ""
     lifecycle = raw.get("lifecycle_policy") or {}
     value = {"id": raw["id"], "name": raw.get("name"), "state": state, "status": status, "error": raw.get("error"),
+             "class": raw.get("class"), "created": raw.get("created_at"), "created_at": raw.get("created_at"),
              "image": raw.get("image_ref") or image, "network": "unknown",
+             "persistent": raw.get("persistent"), "labels": raw.get("labels"), "user": raw.get("user"),
+             "wake_on_request": lifecycle.get("wake_on_request"), "on_timeout": lifecycle.get("on_timeout"),
+             "on_idle_timeout": lifecycle.get("on_idle_timeout"),
              "memoryMB": raw.get("memory_mib"), "idleSeconds": lifecycle.get("idle_expiry_seconds"),
              "lifetimeSeconds": lifecycle.get("timeout_seconds")}
     if state == "failed" and not value["error"]:
@@ -48,18 +56,70 @@ def info(raw: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in value.items() if v is not None}
 
 
-def create(client: Client, options: dict[str, Any], timeout: float) -> dict[str, Any]:
+def env_update(env: Mapping[str, str] | None, unset: Sequence[str]) -> dict[str, Any]:
+    if env is not None and not isinstance(env, Mapping):
+        raise SandboxError("Pass a mapping of environment variable names to strings.")
+    if isinstance(unset, (str, bytes)) or not isinstance(unset, Sequence):
+        raise SandboxError("Pass a list of variable names to unset.")
+    values, removed = dict(env or {}), list(unset)
+    if not values and not removed:
+        raise SandboxError("Specify at least one environment variable to set or unset.")
+    for name in (*values, *removed):
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or name.startswith("VMPAL_"):
+            raise SandboxError("Use valid environment variable names outside the reserved VMPAL_ prefix.")
+    if not values.keys().isdisjoint(removed):
+        raise SandboxError("Cannot set and unset the same environment variable.")
+    total = 0
+    for name, value in values.items():
+        if not isinstance(value, str) or "\0" in value:
+            raise SandboxError("Environment variable values must be strings without NUL characters.")
+        try:
+            size = len(name) + 1 + len(value.encode())
+        except UnicodeError:
+            raise SandboxError("Environment variable values must be valid UTF-8.") from None
+        total += size
+        if size > 128 << 10 or total > 1 << 20:
+            raise SandboxError("Limit environment changes to 128 KiB per variable and 1 MiB in total.")
+    return {"env": values, "unset": removed}
+
+
+def policy(client: Client, allow_domains: Sequence[str], secrets: Sequence[str], network: str = "off") -> dict[str, Any]:
+    for name, values in (("allow_domains", allow_domains), ("secrets", secrets)):
+        if (not isinstance(values, (list, tuple)) or
+                any(not isinstance(value, str) or not value.strip() for value in values)):
+            raise SandboxError(f"{name} must be a list of nonempty strings.")
+    if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", name) for name in secrets):
+        raise SandboxError("Use variable names only in secrets. Keep their values on the host.")
+    if not allow_domains:
+        if secrets:
+            raise SandboxError("Specify allow_domains when requesting secrets.")
+        return {}
+    if network != "off":
+        raise SandboxError("Use allow_domains on its own without network='internet'.")
+    if not client.keyed:
+        raise SandboxError("For allow_domains or secrets, set VMPAL_V1_API_URL and VMPAL_API_KEY from Settings or Fleet.")
+    fields: dict[str, Any] = {"network_policy": {"block_all": True, "allow_domains": list(allow_domains)}}
+    if secrets:
+        fields["secrets"] = list(secrets)
+    return fields
+
+
+def create(client: Client, options: dict[str, Any], timeout: float, policy_fields: dict[str, Any],
+           extra: dict[str, Any]) -> dict[str, Any]:
     if options["network"] not in ("off", "internet"):
         raise SandboxError('network must be "off" or "internet".')
     if not math.isfinite(timeout) or timeout <= 0:
         raise SandboxError("timeout must be positive.")
     body: dict[str, Any] = {
+        **extra,
         "image": options["image"], "wait_seconds": 0, "idempotency_key": uuid.uuid4().hex,
         "create_timeout_seconds": math.ceil(timeout),
-        "lifecycle_policy": {"idle_expiry_seconds": options.get("idleSeconds", 1800),
+        "lifecycle_policy": {**extra["lifecycle_policy"], "idle_expiry_seconds": options.get("idleSeconds", 1800),
                              "timeout_seconds": options.get("lifetimeSeconds", 43200)},
     }
-    if options["network"] == "off":
+    if policy_fields:
+        body.update(policy_fields)
+    elif options["network"] == "off":
         body["network_policy"] = {"block_all": True}
     if "name" in options:
         body["name"] = options["name"]
@@ -81,6 +141,7 @@ def wait_ready(client: Client, path: str, left: float) -> dict[str, Any]:
 
 def sandboxes(client: Client) -> Iterator[dict[str, Any]]:
     query: dict[str, Any] = {}
+    seen: set[str] = set()
     while True:
         page = client.call("GET", "/sandboxes", query, again=True)
         for item in page["sandboxes"]:
@@ -88,8 +149,9 @@ def sandboxes(client: Client) -> Iterator[dict[str, Any]]:
         cursor = page.get("next_cursor")
         if not cursor:
             return
-        if cursor == query.get("cursor"):
+        if cursor in seen:
             raise SandboxError("VMPal returned a repeated sandbox list cursor.")
+        seen.add(cursor)
         query = {"cursor": cursor}
 
 

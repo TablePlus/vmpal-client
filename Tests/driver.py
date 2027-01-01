@@ -34,12 +34,30 @@ def run(op: str, call: dict):
         box = vmpal.Sandbox.create(call["image"], **options(call.get("options", {})))
         boxes[box.id] = box
         return box.id
+    if op == "clone":
+        box = vmpal.Sandbox.create_from_vm(call["vm"], **options(call.get("options", {})))
+        boxes[box.id] = box
+        return box.id
     if op == "connect":
         box = vmpal.Sandbox.connect(call["name"])
         boxes[box.id] = box
         return box.id
     if op == "list":
         return vmpal.Sandbox.list()
+    if op == "screenshot":
+        return base64.b64encode(box.computer.screenshot()).decode()
+    if op == "tree":
+        return box.computer.tree()
+    if op == "click":
+        return box.computer.click(call["x"], call["y"])
+    if op == "move":
+        return box.computer.move(call["x"], call["y"])
+    if op == "scroll":
+        return box.computer.scroll(call["x"], call["y"], call["deltaX"], call["deltaY"])
+    if op == "type":
+        return box.computer.type(call["text"])
+    if op == "press":
+        return box.computer.press(call["key"])
     if op == "info":
         return box.info()
     if op == "exec":

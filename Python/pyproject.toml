@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vmpal"
-version = "0.2.0"
-description = "Run disposable Linux sandboxes locally or through VMPal Fleet"
+version = "0.3.0"
+description = "Run sandboxes from Linux images or existing VMs locally or through VMPal Fleet"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []

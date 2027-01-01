@@ -85,6 +85,7 @@ type commandAnswer struct {
 // Command tracks a job started by Sandbox.Start. Multiple callers can wait
 // for its result or cancel it while another caller waits.
 type Command struct {
+	process            *toolboxProcess
 	ID                 string
 	box                *Sandbox
 	path               string
@@ -112,11 +113,15 @@ func (s *Sandbox) Exec(ctx context.Context, command []string, opts *ExecOptions)
 	}
 	result, err := cmd.Wait(ctx)
 	if err != nil && result == nil {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		_ = cmd.requestCancel(cleanup)
+		cmd.abort(ctx)
 	}
 	return result, err
+}
+
+func (c *Command) abort(ctx context.Context) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_ = c.requestCancel(cleanup)
 }
 
 // Start submits the command and returns without waiting for it to finish.
@@ -144,6 +149,9 @@ func (s *Sandbox) start(ctx context.Context, command []string, opts *ExecOptions
 	if request.TimeoutSeconds == 0 {
 		request.TimeoutSeconds = 600
 	}
+	if s.toolbox != "" {
+		return s.startProcess(ctx, command, request.ExecOptions, wait)
+	}
 	q := url.Values{}
 	if wait {
 		q.Set("wait", strconv.Itoa(waitSeconds))
@@ -155,16 +163,20 @@ func (s *Sandbox) start(ctx context.Context, command []string, opts *ExecOptions
 	if a.JobID == "" || a.JobID == "." || a.JobID == ".." || strings.ContainsAny(a.JobID, "/\r\n") {
 		return nil, &SandboxError{Message: "VMPal returned an invalid job ID."}
 	}
-	c := &Command{
-		ID: a.JobID, box: s, path: "/exec/" + url.PathEscape(a.JobID),
-		args: append([]string(nil), command...), check: request.Check,
-		onStdout: request.OnStdout, onStderr: request.OnStderr,
-		reading: make(chan struct{}, 1), done: make(chan struct{}),
-	}
+	c := s.newCommand(command, request.ExecOptions, a.JobID, "/exec/"+url.PathEscape(a.JobID))
 	if err := c.take(a); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+func (s *Sandbox) newCommand(command []string, o ExecOptions, id, path string) *Command {
+	return &Command{
+		ID: id, box: s, path: path,
+		args: append([]string(nil), command...), check: o.Check,
+		onStdout: o.OnStdout, onStderr: o.OnStderr,
+		reading: make(chan struct{}, 1), done: make(chan struct{}),
+	}
 }
 
 func (c *Command) take(a commandAnswer) error {
@@ -222,6 +234,15 @@ func (c *Command) read(ctx context.Context, wait bool) (*Result, error) {
 	}
 	defer func() { <-c.reading }()
 	for c.result == nil {
+		if c.process != nil {
+			if err := c.pollProcess(ctx, wait); err != nil {
+				return nil, err
+			}
+			if !wait {
+				break
+			}
+			continue
+		}
 		q := url.Values{
 			"stdout": {strconv.FormatInt(c.stdoutOffset, 10)},
 			"stderr": {strconv.FormatInt(c.stderrOffset, 10)},
@@ -264,6 +285,9 @@ func (c *Command) requestCancel(ctx context.Context) error {
 	case <-c.done:
 		return nil
 	default:
+		if c.process != nil {
+			return c.stopProcess(ctx)
+		}
 		// The cancel response repeats old output. Read only new bytes via Wait.
 		return c.box.call(ctx, http.MethodPost, c.path+"/cancel", nil, nil, nil, true)
 	}

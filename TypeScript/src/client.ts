@@ -43,6 +43,7 @@ type Request = {
   timeout: number;
   send?: (write: Write) => Promise<void>;
   opened?: (request: http.ClientRequest) => void;
+  signal?: AbortSignal;
 };
 
 function errorCode(error: unknown): string {
@@ -51,7 +52,7 @@ function errorCode(error: unknown): string {
 
 function transmit(options: https.RequestOptions, secure: boolean, request: Request): Promise<http.IncomingMessage> {
   return new Promise((resolve, reject) => {
-    const outgoing = (secure ? https : http).request({ ...options, agent: false });
+    const outgoing = (secure ? https : http).request({ ...options, agent: false, signal: request.signal });
     let answered = false;
     outgoing.setTimeout(request.timeout, () => outgoing.destroy(new Error(`no answer in ${request.timeout / 1000} seconds`)));
     // Without the check, a body cut short by an early answer (an error) would hide that answer.
@@ -98,10 +99,11 @@ function failure(status: number, body: Buffer): SandboxError {
   return new SandboxError(`VMPal answered ${status}.`, status);
 }
 
-async function answer(response: http.IncomingMessage): Promise<unknown> {
+async function answer(response: http.IncomingMessage, raw = false): Promise<unknown> {
   const body = await read(response);
   const status = response.statusCode ?? 0;
   if (status >= 300) throw failure(status, body);
+  if (raw) return body;
   return body.length ? JSON.parse(body.toString()) : {};
 }
 
@@ -146,14 +148,8 @@ function configured(): (Address & { fleet: boolean }) | undefined {
   return { ...checked, fleet: urlName !== "VMPAL_SANDBOX_URL" || checked.url.endsWith("/v1/sandbox") };
 }
 
-/** Fleet and local client keys use the same Daytona-compatible API. */
-export function fleetMode(): boolean {
-  return configured()?.fleet ?? false;
-}
-
-async function askEngine(): Promise<Address> {
+async function askEngine(socketPath: string): Promise<Address> {
   if (process.platform === "win32") throw new VMPalNotRunning("On Windows, set VMPAL_V1_API_URL and VMPAL_API_KEY from VMPal Settings › Sandboxes › Add Client.");
-  const socketPath = process.env.VMPAL_SANDBOX_SOCKET || path.join(os.homedir(), ".vmpal", "docker.sock");
   let response: http.IncomingMessage;
   let body: Buffer;
   try {
@@ -179,19 +175,39 @@ function dropped(error: unknown): SandboxError {
   return new SandboxError(`The connection to VMPal dropped: ${message || errorCode(error)}`, 0, { cause: error });
 }
 
-/** Use an explicit client endpoint or discover this computer's VMPal. */
-class Client {
-  #found: Promise<Address> | undefined;
+// Share discovery across handles using the same socket. Keep at most one
+// socket cached globally. Older handles retain their own discovery record.
+type Discovery = { socket: string; found?: Promise<Address> };
+let latest: Discovery | undefined;
+
+function discovery(): Discovery {
+  const socket = process.env.VMPAL_SANDBOX_SOCKET || path.join(os.homedir(), ".vmpal", "docker.sock");
+  if (latest?.socket !== socket) latest = { socket };
+  return latest;
+}
+
+// Each sandbox and its commands, files and desktop share one configuration.
+// Only a discovered endpoint may refresh its temporary key.
+export class Client {
+  readonly #target = configured() ?? discovery();
+
+  /** Local client keys and Fleet share the Daytona-compatible image API. */
+  get keyed(): boolean {
+    return "fleet" in this.#target && this.#target.fleet;
+  }
 
   async #address(stale?: Address): Promise<Address> {
-    const explicit = configured();
-    if (explicit) return explicit;
-    const known = await this.#found?.catch(() => undefined);
-    if (known && !(stale && known.url === stale.url && known.key === stale.key)) return known;
-    const asked = askEngine();
-    this.#found = asked;
+    const target = this.#target;
+    if ("url" in target) return target;
+    if (target.found) {
+      if (!stale) return target.found;
+      const known = await target.found;
+      if (known.url !== stale.url || known.key !== stale.key) return known;
+    }
+    const asked = askEngine(target.socket);
+    target.found = asked;
     asked.catch(() => {
-      if (this.#found === asked) this.#found = undefined;
+      if (target.found === asked) target.found = undefined;
     });
     return asked;
   }
@@ -239,8 +255,10 @@ class Client {
   async call<T>(
     method: string,
     path: string,
-    { query, body, wait = 0, again = false, timeoutMs }: {
-      query?: Query; body?: unknown; wait?: number; again?: boolean; timeoutMs?: number;
+    { query, body, wait = 0, again = false, timeoutMs, idleTimeoutMs = (wait + 60) * 1000, raw = false, signal }: {
+      query?: Query; body?: unknown; wait?: number; again?: boolean; timeoutMs?: number; raw?: boolean; signal?: AbortSignal;
+      /** Override the normal socket inactivity limit for synchronous operations such as disk copies. */
+      idleTimeoutMs?: number;
     } = {},
   ): Promise<T> {
     const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
@@ -251,16 +269,18 @@ class Client {
         : {};
     for (let attempt = 1; ; attempt++) {
       try {
+        signal?.throwIfAborted();
         const response = await this.open({
-          method,
+          method, signal,
           path,
           query: wait ? { ...query, wait } : query,
           headers,
-          timeout: Math.min((wait + 60) * 1000, Math.max(1, timeoutMs ?? Infinity)),
+          timeout: Math.max(1, Math.min(idleTimeoutMs, timeoutMs ?? Infinity, 2_147_483_647)),
           send: data ? (write) => write(data) : undefined,
         });
-        return (await answer(response)) as T;
+        return (await answer(response, raw)) as T;
       } catch (error) {
+        signal?.throwIfAborted();
         if (error instanceof SandboxError || !again || attempt > 1) throw dropped(error);
       }
     }
@@ -343,5 +363,3 @@ class Client {
     };
   }
 }
-
-export const client = new Client();

@@ -59,10 +59,16 @@ func (s *Sandbox) WriteFile(ctx context.Context, path string, data []byte) error
 }
 
 // Upload copies a directory's contents into destination (default /workspace).
-// For a single file, destination names the file or ends in / to keep its name.
+// A file keeps its name in /workspace or any destination ending with /.
+// Otherwise destination is the new file path.
 func (s *Sandbox) Upload(ctx context.Context, source, destination string) error {
 	if destination == "" {
 		destination = "/workspace"
+	}
+	if s.toolbox != "" {
+		if _, err := absolute(destination); err != nil {
+			return err
+		}
 	}
 	// Resolve only the selected item. Links inside an uploaded tree stay links.
 	item, err := filepath.EvalSymlinks(source)
@@ -79,7 +85,7 @@ func (s *Sandbox) Upload(ctx context.Context, source, destination string) error 
 		if !path.IsAbs(target) {
 			target = path.Join("/workspace", target)
 		}
-		if strings.HasSuffix(destination, "/") {
+		if target == "/workspace" || strings.HasSuffix(destination, "/") {
 			folder, name = target, filepath.Base(source)
 		} else {
 			folder, name = path.Dir(target), path.Base(target)
@@ -88,6 +94,13 @@ func (s *Sandbox) Upload(ctx context.Context, source, destination string) error 
 			}
 		}
 	}
+	if s.toolbox != "" {
+		return s.uploadToolbox(ctx, item, folder, name, info)
+	}
+	return s.packAndPut(ctx, item, name, "archive", folder)
+}
+
+func (s *Sandbox) packAndPut(ctx context.Context, item, name, resource, folder string) error {
 	reader, writer := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
@@ -95,7 +108,7 @@ func (s *Sandbox) Upload(ctx context.Context, source, destination string) error 
 		writer.CloseWithError(err)
 		done <- err
 	}()
-	err = s.put(ctx, "archive", folder, reader)
+	err := s.put(ctx, resource, folder, reader)
 	// A refusal can arrive before the server reads the request body.
 	reader.Close()
 	packErr := <-done
@@ -123,12 +136,7 @@ func (s *Sandbox) Download(ctx context.Context, source, destination string) erro
 	defer os.RemoveAll(staging)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	body, err := s.transfer(ctx, http.MethodGet, "archive", source, nil)
-	if err != nil {
-		return err
-	}
-	defer body.Close()
-	if err := Unpack(transferReader{body}, staging); err != nil {
+	if err := s.downloadTo(ctx, source, staging); err != nil {
 		return err
 	}
 	items, err := os.ReadDir(staging)

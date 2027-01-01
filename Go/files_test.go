@@ -58,6 +58,8 @@ func TestUploadDestinations(t *testing.T) {
 	}
 	for _, tc := range []struct{ source, destination, folder, name string }{
 		{source, "", "/workspace", "app"},
+		{item, "", "/workspace", "app"},
+		{item, "/workspace", "/workspace", "app"},
 		{item, "bin/run", "/workspace/bin", "run"},
 		{item, "/opt/tools/", "/opt/tools", "app"},
 		{item, "/opt/program", "/opt", "program"},
@@ -155,6 +157,41 @@ func TestDownloadChecksLocalLinksBeforeMoving(t *testing.T) {
 	for _, p := range []string{filepath.Join(target, "a"), filepath.Join(outside, "unsafe")} {
 		if _, err := os.Lstat(p); !os.IsNotExist(err) {
 			t.Fatalf("download touched %q: %v", p, err)
+		}
+	}
+}
+
+func TestKeyedSingleFileDefaultUpload(t *testing.T) {
+	item := filepath.Join(t.TempDir(), "app + build")
+	if err := os.WriteFile(item, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Query().Get("path") != "/workspace/app + build" {
+			t.Errorf("unexpected upload: %s %s", r.Method, r.URL)
+		}
+		switch r.URL.Path {
+		case "/toolbox/box/files/upload":
+			stream, _, err := r.FormFile("file")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer stream.Close()
+			if data, err := io.ReadAll(stream); err != nil || string(data) != "data" {
+				t.Errorf("upload: %q, %v", data, err)
+			}
+		case "/toolbox/box/files/permissions":
+		default:
+			t.Errorf("unexpected upload operation: %s", r.URL)
+		}
+		w.WriteHeader(204)
+	}))
+	defer srv.Close()
+	box := (&Client{URL: srv.URL, Key: "local", keyed: true}).sandbox("box", false)
+	for _, dest := range []string{"", "/workspace", "/workspace/"} {
+		if err := box.Upload(t.Context(), item, dest); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

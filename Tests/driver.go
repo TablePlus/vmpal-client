@@ -21,11 +21,13 @@ var (
 )
 
 type request struct {
-	Number                                            int `json:"id_"`
-	Op, ID, Name, Image, Box, Path, Archive, From, To string
-	Command                                           json.RawMessage
-	Options                                           json.RawMessage
-	Data                                              []byte
+	X, Y, DeltaX, DeltaY                                  int
+	Text, Key                                             string
+	Number                                                int `json:"id_"`
+	Op, ID, Name, Image, VM, Box, Path, Archive, From, To string
+	Command                                               json.RawMessage
+	Options                                               json.RawMessage
+	Data                                                  []byte
 }
 
 func (r request) run(ctx context.Context) (any, error) {
@@ -35,22 +37,34 @@ func (r request) run(ctx context.Context) (any, error) {
 	switch r.Op {
 	case "list":
 		return client.List(ctx)
-	case "create", "connect":
+	case "create", "clone", "connect":
 		var box *vmpal.Sandbox
 		var err error
 		if r.Op == "connect" {
 			box, err = client.Connect(ctx, r.Name)
+		} else if r.Op == "clone" {
+			var opts struct {
+				vmpal.CloneOptions
+				AllowDomains, Secrets []string
+			}
+			if err = json.Unmarshal(r.Options, &opts); err != nil {
+				return nil, err
+			}
+			opts.CloneOptions.AllowDomains, opts.CloneOptions.Secrets = opts.AllowDomains, opts.Secrets
+			box, err = client.CreateFromVM(ctx, r.VM, &opts.CloneOptions)
 		} else {
 			var opts struct {
 				vmpal.CreateOptions
-				Keep    bool
-				Timeout float64
+				AllowDomains, Secrets []string
+				Keep                  bool
+				Timeout               float64
 			}
 			if err = json.Unmarshal(r.Options, &opts); err != nil {
 				return nil, err
 			}
 			opts.CreateOptions.Timeout = time.Duration(opts.Timeout * float64(time.Second))
 			opts.CreateOptions.Keep = opts.Keep
+			opts.CreateOptions.AllowDomains, opts.CreateOptions.Secrets = opts.AllowDomains, opts.Secrets
 			box, err = client.Create(ctx, r.Image, &opts.CreateOptions)
 		}
 		if err != nil {
@@ -92,6 +106,20 @@ func (r request) run(ctx context.Context) (any, error) {
 	}
 	box := b.(*vmpal.Sandbox)
 	switch r.Op {
+	case "screenshot":
+		return box.Computer.Screenshot(ctx)
+	case "tree":
+		return box.Computer.Tree(ctx)
+	case "click":
+		return nil, box.Computer.Click(ctx, r.X, r.Y)
+	case "move":
+		return nil, box.Computer.Move(ctx, r.X, r.Y)
+	case "scroll":
+		return nil, box.Computer.Scroll(ctx, r.X, r.Y, r.DeltaX, r.DeltaY)
+	case "type":
+		return nil, box.Computer.Type(ctx, r.Text)
+	case "press":
+		return nil, box.Computer.Press(ctx, r.Key)
 	case "info":
 		return box.Info(ctx)
 	case "delete":

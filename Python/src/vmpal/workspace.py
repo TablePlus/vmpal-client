@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import BinaryIO, Sequence
 
-from . import Sandbox
+from . import Sandbox, _archive
 from ._client import _configured
 
 
@@ -166,18 +166,73 @@ def _vm_args(job: Job, source: Path, returned: Path, seconds: int) -> list[str]:
 
 def _image(job: Job, source: Path, returned: Path, log: BinaryIO, args: argparse.Namespace) -> int:
     assert job.image
+    if args.daytona:
+        return _daytona(job, source, returned, log, args)
     configured = _configured()
     if args.client:
-        if not configured or not configured[2]:
-            raise ValueError("Specify the VMPal client URL and key before using --client.")
+        if not configured or not os.getenv("VMPAL_V1_API_URL"):
+            raise ValueError("Set VMPAL_V1_API_URL and VMPAL_API_KEY together before using --client.")
     elif configured:
-        raise ValueError("Unset sandbox URLs for local workspaces. Use --client to send files to a configured endpoint.")
+        raise ValueError("Unset sandbox URLs for local workspaces. Choose --client for VMPal or --daytona for the Daytona SDK.")
     with Sandbox.create(job.image, network="internet" if args.internet else "off") as box:
         box.files.upload(source, "/workspace/project")
         result = box.exec(job.command, cwd="/workspace/project", timeout=args.timeout)
         log.write((result.stdout + result.stderr).encode())
         box.files.download("/workspace/project", returned)
         return result.exit_code if result.exit_code is not None else 125
+
+
+def _daytona(job: Job, source: Path, returned: Path, log: BinaryIO, args: argparse.Namespace) -> int:
+    """Use the separately installed Daytona v2 SDK only when explicitly requested."""
+    url = os.getenv("DAYTONA_V2_API_URL", "")
+    key = os.getenv("DAYTONA_API_KEY", "")
+    if not url.strip() or not key.strip():
+        raise ValueError("Set DAYTONA_V2_API_URL and DAYTONA_API_KEY together before using --daytona.")
+    # Validate the URL and reject ambiguous settings before importing an optional transport.
+    configured = _configured()
+    install = "For --daytona, install the optional Daytona v2 SDK with python -m pip install 'daytona>=2.23,<3'."
+    try:
+        from daytona import Daytona, DaytonaConfig
+    except ImportError:
+        raise ValueError(install) from None
+    if not hasattr(Daytona, "v2"):
+        raise ValueError(install)
+
+    base = "/workspace/project"
+    incoming = returned.parent / "input.tar"
+    outgoing = returned.parent / "output.tar"
+    with incoming.open("wb") as stream:
+        _archive.pack(source, "", stream.write)
+    try:
+        with Daytona(DaytonaConfig(api_key=key)) as client:
+            # The v2 namespace reads its endpoint from the environment on first access.
+            v2 = client.v2
+            if os.getenv("DAYTONA_V2_API_URL") != url or _configured() != configured:
+                raise ValueError("The Daytona endpoint or credentials changed before startup.")
+            network = {} if args.internet else {"network_policy": {"block_all": True}}
+            box = v2.create(job.image, **network)
+            try:
+                if box.state != "started":
+                    box.wait(timeout=240)
+                box.fs.mkdir(base)
+                box.fs.upload_file(incoming, "/tmp/in.tar")
+                if box.exec(argv=["tar", "-xf", "/tmp/in.tar", "-C", base]).exit_code != 0:
+                    raise ValueError("The image needs tar to open a workspace.")
+                result = box.exec(argv=list(job.command), cwd=base, execution_timeout=args.timeout)
+                log.write((result.stdout + result.stderr).encode())
+                if box.exec(argv=["tar", "-cf", "/tmp/out.tar", "-C", base, "."]).exit_code != 0:
+                    raise ValueError("Could not collect the guest's changes.")
+                box.fs.download_file("/tmp/out.tar", outgoing)
+            finally:
+                box.delete()
+    except Exception as error:
+        # Third-party errors can include request headers. Keep the key out of results.json.
+        raise ValueError(f"Daytona SDK job failed: {str(error).replace(key, '[key]')}") from None
+
+    returned.mkdir()
+    with outgoing.open("rb") as stream:
+        _archive.unpack(iter(lambda: stream.read(65536), b""), returned)
+    return result.exit_code if result.exit_code is not None else 125
 
 
 def _run(job: Job, source: Path, options: argparse.Namespace, output: Path) -> dict:
@@ -211,15 +266,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--project", type=Path, default=Path.cwd(), help="Git project root")
     ap.add_argument("--image", action="append", default=[], help="Linux sandbox image, repeatable")
-    ap.add_argument("--vm", action="append", default=[], help="Shut-down VM to clone on a Mac, repeatable")
+    ap.add_argument("--vm", action="append", default=[],
+                    help="Clone a VM on Mac by name, ID, or full .vmpal path in a registered location. "
+                         "Running or paused VMs need live snapshot support. Repeat for more VMs.")
     ap.add_argument("--matrix", type=Path, help="JSON jobs with command arrays and a vm or image each")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--jobs", type=int, default=2, help="Maximum simultaneous targets")
     ap.add_argument("--output", type=Path, help="New directory outside the project for patches, logs and report")
     ap.add_argument("--dry-run", action="store_true", help="List files and targets without running or sending anything")
     ap.add_argument("--exclude", action="append", default=[], metavar="PATTERN", help="Exclude extra paths, repeatable")
-    ap.add_argument("--client", "--daytona", action="store_true",
-                    help="Send image jobs to the configured VMPal client endpoint (local or Fleet)")
+    transport = ap.add_mutually_exclusive_group()
+    transport.add_argument("--client", action="store_true",
+                           help="Use the VMPal SDK with VMPAL_V1_API_URL and VMPAL_API_KEY for image jobs (local or Fleet).")
+    transport.add_argument("--daytona", action="store_true",
+                           help="Use the optional Daytona v2 SDK with DAYTONA_V2_API_URL and DAYTONA_API_KEY for image jobs.")
     ap.add_argument("--internet", action="store_true", help="Enable internet for Linux images. VM clones use shared networking.")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     options = ap.parse_args(argv)

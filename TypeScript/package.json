@@ -1,8 +1,8 @@
 {
   "name": "@tableplus/vmpal",
   "publishConfig": { "access": "public" },
-  "version": "0.2.0",
-  "description": "Run disposable Linux sandboxes locally or through VMPal Fleet",
+  "version": "0.3.0",
+  "description": "Run sandboxes from Linux images or existing VMs locally or through VMPal Fleet",
   "homepage": "https://vmpal.com",
   "repository": {
     "type": "git",
@@ -21,6 +21,7 @@
   "files": ["dist"],
   "scripts": {
     "build": "tsc -p .",
+    "test": "node --test tests/*.test.ts",
     "prepack": "tsc -p ."
   },
   "devDependencies": {

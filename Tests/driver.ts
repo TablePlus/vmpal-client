@@ -16,6 +16,11 @@ async function run(op: string, call: any): Promise<unknown> {
       boxes.set(made.id, made);
       return made.id;
     }
+    case "clone": {
+      const made = await Sandbox.createFromVM(call.vm, call.options);
+      boxes.set(made.id, made);
+      return made.id;
+    }
     case "connect": {
       const found = await Sandbox.connect(call.name);
       boxes.set(found.id, found);
@@ -23,6 +28,20 @@ async function run(op: string, call: any): Promise<unknown> {
     }
     case "list":
       return Sandbox.list();
+    case "screenshot":
+      return (await box.computer.screenshot()).toString("base64");
+    case "tree":
+      return box.computer.tree();
+    case "click":
+      return box.computer.click(call.x, call.y);
+    case "move":
+      return box.computer.move(call.x, call.y);
+    case "scroll":
+      return box.computer.scroll(call.x, call.y, call.deltaX, call.deltaY);
+    case "type":
+      return box.computer.type(call.text);
+    case "press":
+      return box.computer.press(call.key);
     case "info":
       return box.info();
     case "exec": {

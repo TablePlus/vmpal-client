@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import http.client
+import math
 import os
 import posixpath
 import socket
@@ -9,18 +10,23 @@ import threading
 import time
 import uuid
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 from urllib.parse import quote
 
 from . import _archive, _fleet
-from ._client import CHUNK, Client, SandboxError, fleet_mode
+from ._client import CHUNK, Client, SandboxError
+from ._code import CodeMixin
+from ._files import ExtendedFiles
+from ._git import Git
+from ._lifecycle import LifecycleMixin, VolumeMount, create_fields, deadline as lifecycle_deadline
+from ._preview import Ports, SystemMetrics, get_metrics
+from ._pty import PTYMixin
 
 # Under the 30 to 100 s that proxies and MCP clients give an answer.
 WAIT = 25
 
-_client = Client()
 _holds: "weakref.WeakSet[_Hold]" = weakref.WeakSet()
 Output = Callable[[str], None]
 PathLike = Union[str, "os.PathLike[str]"]
@@ -61,53 +67,64 @@ class _Hold(threading.Thread):
     """An open connection for the sandbox's life: VMPal deletes the sandbox a few seconds after it goes, so with this program,
     even one that crashed or was killed."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, client: Client):
         super().__init__(name="vmpal-sandbox", daemon=True)
+        self._client = client
         self._path = path
         self._closed = False
-        self._connection: Optional[http.client.HTTPConnection] = None
+        self._socket: Optional[socket.socket] = None
         self._guard = threading.Lock()
         _holds.add(self)
 
     def _keep(self, connection: http.client.HTTPConnection) -> None:
         with self._guard:
-            self._connection = connection
+            # HTTPConnection drops its socket reference when a Connection: close
+            # response starts. The response keeps the stream open for heartbeats.
+            self._socket = connection.sock
+        if self._closed:  # close() raced with connect().
+            self.close()
 
     def run(self) -> None:
         while not self._closed:
             try:
-                connection, response = _client.open("GET", self._path, {}, {}, 60, opened=self._keep)
+                connection, response = self._client.open("GET", self._path, {}, {}, 60, opened=self._keep)
                 try:
                     if 400 <= response.status < 500:
                         return
-                    while line := response.readline():
+                    while not self._closed and (line := response.readline()):
                         if b"ended" in line:
                             return
                 finally:
-                    with self._guard:
-                        self._connection = None
-                        connection.close()
+                    response.close()
+                    connection.close()
             except (OSError, http.client.HTTPException, SandboxError, ValueError, AttributeError):
                 pass
+            finally:
+                with self._guard:
+                    self._socket = None
             if not self._closed:
                 time.sleep(0.5)
 
     def close(self) -> None:
         self._closed = True
         with self._guard:
-            sock = self._connection.sock if self._connection else None
-            if sock:
+            if self._socket is not None:
                 try:
-                    sock.shutdown(socket.SHUT_RDWR)
+                    self._socket.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
 
     def forget(self) -> None:
         """In a forked child, whose copy of the connection would keep the sandbox after the parent went."""
         self._closed = True
-        sock = self._connection.sock if self._connection else None
-        if sock:
-            os.close(sock.detach())
+        # A vanished thread may have owned the lock. Never call shutdown here:
+        # it would also cut off the parent's end of this shared connection.
+        self._guard = threading.Lock()
+        sock, self._socket = self._socket, None
+        if sock is not None:
+            descriptor = sock.detach()
+            if descriptor >= 0:
+                os.close(descriptor)
 
 
 if hasattr(os, "register_at_fork"):
@@ -117,7 +134,9 @@ if hasattr(os, "register_at_fork"):
 class Command:
     """A command that Sandbox.start started."""
 
-    def __init__(self, path: str, command: list[str], answer: dict[str, Any], process: Optional[_fleet.Process] = None):
+    def __init__(self, path: str, command: list[str], answer: dict[str, Any], process: Optional[_fleet.Process] = None,
+                 *, _client: Optional[Client] = None):
+        self._client = _client or Client.current()
         self.id: str = answer["jobId"]
         self.command = command
         self._process = process
@@ -151,7 +170,7 @@ class Command:
         if self._process:
             self._take(self._process.poll(bool(wait)))
         else:
-            self._take(_client.call("GET", self._path, self._offsets, wait=wait, again=True))
+            self._take(self._client.call("GET", self._path, self._offsets, wait=wait, again=True))
 
     @property
     def running(self) -> bool:
@@ -184,7 +203,7 @@ class Command:
             if self._process:
                 self._process.cancel()
             else:
-                _client.call("POST", self._path + "/cancel", again=True)
+                self._client.call("POST", self._path + "/cancel", again=True)
 
     def cancel(self) -> Result:
         """Ends it: SIGTERM, then SIGKILL 5 seconds later."""
@@ -192,17 +211,63 @@ class Command:
         return self.wait()
 
 
-class Files:
+class Computer:
+    """Control a VM clone's desktop. Coordinates are pixels in the screenshot."""
+
+    def __init__(self, sandbox_id: str, *, _client: Optional[Client] = None):
+        self._client = _client or Client.current()
+        self._path = "/sandboxes/" + _fleet.segment(sandbox_id) + "/computer" if sandbox_id.startswith("vm_") else None
+
+    def _call(self, action: str, **fields: Any) -> Any:
+        if not self._path:
+            raise SandboxError("Computer Use requires a VM clone. Use Sandbox.create_from_vm().")
+        # An input event can have taken effect even when its response was lost.
+        result = self._client.call("POST", self._path, body={"action": action, **fields}, raw=action == "screenshot")
+        if action not in ("screenshot", "tree") and (not isinstance(result, dict) or result.get("ok") is not True):
+            raise SandboxError("VMPal could not apply the input.")
+        return result
+
+    def screenshot(self) -> bytes:
+        """Return a PNG of the guest's display."""
+        data = self._call("screenshot")
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise SandboxError("VMPal did not return a PNG screenshot.")
+        return data
+
+    def tree(self) -> dict[str, Any]:
+        """Read the guest accessibility tree, where supported by VMPal Tools."""
+        return self._call("tree")
+
+    def click(self, x: int, y: int) -> None:
+        self._call("click", x=x, y=y)
+
+    def move(self, x: int, y: int) -> None:
+        self._call("move", x=x, y=y)
+
+    def scroll(self, x: int, y: int, delta_x: int, delta_y: int) -> None:
+        """Scroll at (x, y) in wheel notches. Positive values scroll right and down."""
+        self._call("scroll", x=x, y=y, deltaX=delta_x, deltaY=delta_y)
+
+    def type(self, text: str) -> None:
+        self._call("type", text=text)
+
+    def press(self, key: str) -> None:
+        """Press a key or chord, such as Enter or Ctrl+C."""
+        self._call("press", key=key)
+
+
+class Files(ExtendedFiles):
     """A sandbox's files. Its paths are absolute, or relative to /workspace."""
 
-    def __init__(self, path: str, toolbox: Optional[str] = None):
+    def __init__(self, path: str, toolbox: Optional[str] = None, *, _client: Optional[Client] = None):
+        self._client = _client or Client.current()
         self._path = path
         self._toolbox = toolbox
 
     def read(self, path: str) -> bytes:
         if self._toolbox:
-            return b"".join(_client.download(self._toolbox + "/files/download", {"path": _fleet.absolute(path)}))
-        return b"".join(_client.download(self._path + "/file", {"path": path}))
+            return b"".join(self._client.download(self._toolbox + "/files/download", {"path": _fleet.absolute(path)}))
+        return b"".join(self._client.download(self._path + "/file", {"path": path}))
 
     def read_text(self, path: str, encoding: str = "utf-8") -> str:
         return self.read(path).decode(encoding)
@@ -216,13 +281,13 @@ class Files:
                 send(data[start:start + CHUNK])
 
         if self._toolbox:
-            _client.upload(self._toolbox + "/files/upload", {"path": _fleet.absolute(path), "atomic": "true"}, write, multipart=True)
+            self._client.upload(self._toolbox + "/files/upload", {"path": _fleet.absolute(path), "atomic": "true"}, write, multipart=True)
         else:
-            _client.upload(self._path + "/file", {"path": path}, write)
+            self._client.upload(self._path + "/file", {"path": path}, write)
 
     def upload(self, source: PathLike, destination: str = "/workspace") -> None:
-        """Copies in from this computer: a folder's contents into a folder, or a file as destination (or into it, when it
-        ends with /). Links stay links."""
+        """Copy a directory's contents or one file. A file keeps its name in /workspace
+        or a destination ending in /. Other destinations rename the file. Links stay links."""
         item = Path(source)
         if not item.exists():
             raise FileNotFoundError(f"There's nothing at {item} on this computer.")
@@ -230,14 +295,15 @@ class Files:
             folder, name, item = destination, "", item.resolve()
         else:
             target = _fleet.absolute(destination) if self._toolbox else posixpath.normpath(posixpath.join("/workspace", destination))
-            folder, name = (target, item.absolute().name) if destination.endswith("/") else posixpath.split(target)
+            into = destination == "/workspace" or destination.endswith("/")
+            folder, name = (target, item.absolute().name) if into else posixpath.split(target)
             if not name:
                 raise ValueError("destination names a file, or a folder with / at its end.")
             item = item.resolve()
         if self._toolbox:
-            _fleet.upload(_client, self._toolbox, item, folder, name)
+            _fleet.upload(self._client, self._toolbox, item, folder, name)
         else:
-            _client.upload(self._path + "/archive", {"path": folder}, lambda send: _archive.pack(item, name, send))
+            self._client.upload(self._path + "/archive", {"path": folder}, lambda send: _archive.pack(item, name, send))
 
     def download(self, source: str, destination: PathLike) -> None:
         """Copies out to this computer: a folder's contents into a folder, a file as a file. Files of the same names are
@@ -249,9 +315,9 @@ class Files:
         with tempfile.TemporaryDirectory(prefix=".vmpal-copy-", dir=parent, ignore_cleanup_errors=True) as staging:
             folder = Path(staging)
             if self._toolbox:
-                _fleet.download(_client, self._toolbox, source, folder)
+                _fleet.download(self._client, self._toolbox, source, folder)
             else:
-                _archive.unpack(_client.download(self._path + "/archive", {"path": source}), folder)
+                _archive.unpack(self._client.download(self._path + "/archive", {"path": source}), folder)
             items = list(folder.iterdir())
             if len(items) != 1:
                 raise SandboxError(f"The sandbox's archive of {source} wasn't one item. Nothing was copied.")
@@ -259,77 +325,165 @@ class Files:
 
 
 @dataclass
-class Sandbox:
-    """A throwaway Linux VM. A with statement deletes it at the block's end.
-    The native engine can also delete it on program exit. Fleet uses idle and lifetime limits."""
+class Sandbox(LifecycleMixin, CodeMixin, PTYMixin):
+    """A disposable sandbox. A with statement deletes it at the block's end.
+    VM clones and Fleet sandboxes use idle limits instead of a program lifetime hold."""
 
     id: str
     _hold: Optional[_Hold] = field(default=None, repr=False)
+    _vm: InitVar[bool] = False
+    _bound: InitVar[Optional[Client]] = None
 
-    def __post_init__(self) -> None:
-        self._toolbox = "/toolbox/" + _fleet.segment(self.id) if fleet_mode() else None
-        self._path = "/sandboxes/" + quote(self.id, safe="")
-        self.files = Files(self._path, self._toolbox)
+    def __post_init__(self, _vm: bool, _bound: Optional[Client]) -> None:
+        self._client = _bound or Client.current()
+        # VM clones use the native command and file routes even behind a client key.
+        identifier = _fleet.segment(self.id)
+        toolbox = not _vm and not self.id.startswith("vm_") and self._client.keyed
+        self._toolbox = "/toolbox/" + identifier if toolbox else None
+        self._path = "/sandboxes/" + identifier
+        self.files = Files(self._path, self._toolbox, _client=self._client)
+        self.computer = Computer(self.id, _client=self._client)
+        self.git = Git(self._client, self._toolbox)
+        self.ports = Ports(self._client, self._path, self._toolbox)
+
+    def update_env(self, env: Mapping[str, str] | None = None, *, unset: Sequence[str] = ()) -> None:
+        """Change defaults for future processes. Existing terminals and interpreters stay unchanged.
+
+        Unsetting an override restores the image's value, if present.
+        """
+        if not self._toolbox:
+            raise SandboxError("Environment updates require a Linux image with a Settings or Fleet client key.")
+        self._client.call("POST", self._toolbox + "/env", body=_fleet.env_update(env, unset))
+
+    def metrics(self) -> SystemMetrics:
+        """Read current CPU, memory and disk usage for a keyed Linux image."""
+        return get_metrics(self._client, self._toolbox)
 
     @classmethod
     def create(cls, image: str, *, network: str = "off", name: Optional[str] = None, cpus: Optional[int] = None,
                memory_mb: Optional[int] = None, disk_gb: Optional[int] = None, platform: Optional[str] = None,
                idle_seconds: Optional[int] = None, lifetime_seconds: Optional[int] = None, keep: bool = False,
-               timeout: float = 600) -> "Sandbox":
+               timeout: float = 600, allow_domains: Sequence[str] = (), secrets: Sequence[str] = (),
+               persistent: bool = False, wake_on_request: bool = False, on_timeout: Optional[str] = None,
+               on_idle_timeout: Optional[str] = None, volumes: Sequence[VolumeMount] = (),
+               env: Optional[Mapping[str, str]] = None, labels: Optional[Mapping[str, str]] = None,
+               user: Optional[str] = None) -> "Sandbox":
         """Makes a sandbox with a container image's files, such as node:22, and waits until it's ready.
 
         network: "off" (none at all) or "internet" (public addresses only, never this computer or its network).
+        allow_domains: limit HTTP(S) to these domains with a local or Fleet client key.
+        secrets: host variable names to use through the HTTPS gateway. Requires allow_domains.
         keep: outlive this program on the native engine. Fleet always uses idle_seconds without use (1800)
         or lifetime_seconds (43200). Sandbox.connect finds it again by its id or name.
+        persistent: keep a disk across stop and boot with a Settings or Fleet key.
+        wake_on_request: start a persistent sandbox when it receives a request.
+        on_timeout and on_idle_timeout: stop, pause or delete. Pause requires an unmounted persistent disk.
+        volumes: one named volume mounted at /mnt/<name> on a local Mac or Linux host.
         timeout: seconds to wait. An image's first use downloads it.
         """
-        options = {"image": image, "network": network, "name": name, "cpus": cpus, "memoryMB": memory_mb, "diskGB": disk_gb,
-                   "platform": platform, "idleSeconds": idle_seconds, "lifetimeSeconds": lifetime_seconds, "hold": not keep}
+        options: dict[str, Any] = {
+            "image": image, "network": network, "name": name, "cpus": cpus, "memoryMB": memory_mb, "diskGB": disk_gb,
+            "platform": platform, "idleSeconds": idle_seconds, "lifetimeSeconds": lifetime_seconds, "hold": not keep,
+        }
+        body = {key: value for key, value in options.items() if value is not None}
+        deadline = lifecycle_deadline(timeout)
+        client = Client.current()
+        policy = _fleet.policy(client, allow_domains, secrets, network)
+        extra = create_fields(client, persistent=persistent, volumes=volumes, wake_on_request=wake_on_request,
+                              on_timeout=on_timeout, on_idle_timeout=on_idle_timeout, env=env, labels=labels, user=user)
+        if client.keyed:
+            answer = _fleet.create(client, body, timeout, policy, extra)
+        else:
+            answer = client.call("POST", "/sandboxes", body=body)
+        return cls._wait_ready(client, answer, deadline, timeout, keep=keep)
+
+    @classmethod
+    def create_from_vm(cls, vm: str, *, source_location: Optional[str] = None, location: Optional[str] = None,
+                       computer: Optional[str] = None, timeout: float = 600, allow_domains: Sequence[str] = (),
+                       secrets: Sequence[str] = ()) -> "Sandbox":
+        """Clone a VM by name, ID or absolute .vmpal path and wait for it to start.
+
+        source_location and location are the source and destination folders on the host.
+        computer selects a Fleet computer. Set VMPAL_V1_API_URL and VMPAL_API_KEY together
+        for a local client or Fleet. Clones start offline by default. With a client key,
+        allow_domains enables HTTP(S) access to listed domains and secrets names the host
+        credentials to use. Delete the clone when done or let its idle limit expire.
+        """
+        if not isinstance(vm, str) or not vm.strip():
+            raise SandboxError("Specify a VM name, ID or .vmpal path.")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise SandboxError("timeout must be positive.")
+        client = Client.current()
+        options = {"vm": vm, "sourceLocation": source_location, "location": location, "computer": computer,
+                   "idempotency_key": str(uuid.uuid4()), **_fleet.policy(client, allow_domains, secrets)}
         body = {key: value for key, value in options.items() if value is not None}
         deadline = time.monotonic() + timeout
-        if fleet_mode():
-            answer = _fleet.create(_client, body, timeout)
-        else:
-            answer = _client.call("POST", "/sandboxes", body=body)
-        box = cls(answer["id"])
+        answer = client.call("POST", "/sandboxes/from-vm", body=body, timeout=min(timeout, 60), again=True)
+        return cls._wait_ready(client, answer, deadline, timeout, keep=True, vm=True)
+
+    @classmethod
+    def _wait_ready(cls, client: Client, answer: dict[str, Any], deadline: float, timeout: float, *,
+                    keep: bool, vm: bool = False) -> "Sandbox":
+        box = cls(answer["id"], _vm=vm, _bound=client)
         try:
             if not box._toolbox and not keep:
-                box._hold = _Hold(box._path + "/hold")
+                box._hold = _Hold(box._path + "/hold", client)
                 box._hold.start()
             while answer["state"] == "creating":
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise SandboxError(f"The sandbox wasn't ready after {timeout:g} seconds.")
                 if box._toolbox:
-                    answer = _fleet.wait_ready(_client, box._path, left)
+                    answer = _fleet.wait_ready(client, box._path, left)
                 else:
-                    answer = _client.call("GET", box._path, wait=max(1, min(WAIT, int(left))), again=True)
+                    answer = client.call("GET", box._path, wait=max(1, min(WAIT, int(left))), again=True)
+                if answer.get("id") != box.id:
+                    raise SandboxError("VMPal returned a different sandbox ID.")
             if answer["state"] != "ready":
-                raise SandboxError(answer.get("error") or answer.get("endReason") or f"The sandbox is {answer['state']}.")
-        except BaseException:
-            try:
-                box.delete()
-            except SandboxError:
-                pass
+                message = answer.get("error") or answer.get("endReason") or f"The sandbox is {answer['state']}."
+                raise SandboxError(client.redacted(str(message)))
+        except BaseException as error:
+            box._cleanup_startup(error)
             raise
         return box
+
+    def _cleanup_startup(self, error: BaseException) -> None:
+        try:
+            self.delete()
+        except SandboxError as cleanup:
+            raise error from cleanup
+
+    def fork(self, name: Optional[str] = None, *, timeout: float = 600) -> "Sandbox":
+        """Copy a persistent disk without memory. A stopped or paused source yields a stopped child."""
+        until = lifecycle_deadline(timeout)
+        reply = self._fork_request(name, timeout)
+        child = type(self)(reply["id"], _bound=self._client)
+        try:
+            if reply.get("status") not in ("running", "stopped"):
+                child._wait_for("ready", until)
+        except BaseException as error:
+            child._cleanup_startup(error)
+            raise
+        return child
 
     @classmethod
     def connect(cls, sandbox: str) -> "Sandbox":
         """A sandbox made elsewhere or with keep, by its id or name. It isn't tied to this program."""
-        if fleet_mode():
-            return cls(_fleet.connect(_client, sandbox))
-        return cls(_client.call("GET", "/sandboxes/" + quote(sandbox, safe=""), again=True)["id"])
+        client = Client.current()
+        if client.keyed:
+            return cls(_fleet.connect(client, sandbox), _bound=client)
+        return cls(client.call("GET", "/sandboxes/" + quote(sandbox, safe=""), again=True)["id"], _bound=client)
 
     @staticmethod
     def list() -> "list[dict[str, Any]]":
         """Sandboxes visible to this client, as info gives each."""
-        if fleet_mode():
-            return list(_fleet.sandboxes(_client))
-        return _client.call("GET", "/sandboxes", again=True)
+        client = Client.current()
+        if client.keyed:
+            return list(_fleet.sandboxes(client))
+        return client.call("GET", "/sandboxes", again=True)
 
     def info(self) -> dict[str, Any]:
-        answer = _client.call("GET", self._path, again=True)
+        answer = self._client.call("GET", self._path, again=True)
         return _fleet.info(answer) if self._toolbox else answer
 
     def start(self, command: Union[str, Sequence[str]], *, cwd: Optional[str] = None, env: Optional[Mapping[str, str]] = None,
@@ -345,11 +499,11 @@ class Sandbox:
         request = {"command": arguments, "cwd": cwd, "env": dict(env) if env else None, "user": user, "stdin": stdin,
                    "timeoutSeconds": timeout, "outputLimit": output_limit, "idempotencyKey": uuid.uuid4().hex}
         if self._toolbox:
-            process = _fleet.Process(_client, self._toolbox, request, wait)
-            return Command(self._path, arguments, process.first, process)
-        answer = _client.call("POST", self._path + "/exec", body={key: value for key, value in request.items() if value is not None},
+            process = _fleet.Process(self._client, self._toolbox, request, wait)
+            return Command(self._path, arguments, process.first, process, _client=self._client)
+        answer = self._client.call("POST", self._path + "/exec", body={key: value for key, value in request.items() if value is not None},
                               wait=wait, again=True)
-        return Command(self._path, arguments, answer)
+        return Command(self._path, arguments, answer, _client=self._client)
 
     def exec(self, command: Union[str, Sequence[str]], *, cwd: Optional[str] = None, env: Optional[Mapping[str, str]] = None,
              user: Optional[str] = None, stdin: Optional[str] = None, timeout: int = 600, output_limit: Optional[int] = None,
@@ -377,7 +531,7 @@ class Sandbox:
     def delete(self) -> None:
         """Ends the sandbox and deletes its files. Deleting one that's gone does nothing."""
         try:
-            _client.call("DELETE", self._path, again=True)
+            self._client.call("DELETE", self._path, again=True)
         except SandboxError as error:
             if error.status not in (404, 410):
                 raise
